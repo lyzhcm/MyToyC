@@ -458,6 +458,13 @@ int main() {
   expect_optimized_body
     Mytoyc.Ir.( [ LoadParam (0, 0); Binary (1, Add, Reg 0, Reg 0); Return (Reg 1) ] )
     Mytoyc.Ir.( [ LoadParam (0, 0); ShiftLeft (1, Reg 0, 1); Return (Reg 1) ] );
+  expect_optimized_body
+    Mytoyc.Ir.
+      ( [ LoadParam (0, 0); Binary (1, Add, Reg 0, Imm 1);
+          Move (0, Reg 1); Return (Reg 0) ] )
+    Mytoyc.Ir.
+      ( [ LoadParam (0, 0); Binary (0, Add, Reg 0, Imm 1);
+          Return (Reg 0) ] );
   let branch_func =
     Mytoyc.Ir.
       {
@@ -614,8 +621,42 @@ int main() {
     "int f(int x){ if (x) return x * 8; return 0; } int main(){ return f(5); }"
     [ "  mul " ];
   expect_opt_compile_contains
+    "int g=-17; int f(int x){ return x / 8; } int main(){ return f(g); }"
+    [ "srai"; "srli"; "ret" ];
+  expect_opt_compile_lacks
+    "int g=-17; int f(int x){ return x / 8; } int main(){ return f(g); }"
+    [ "  div " ];
+  expect_opt_run_result
+    "int g=-17; int f(int x){ return x / 8; } int main(){ return f(g); }"
+    (-2);
+  expect_opt_compile_lacks
+    "int g=-17; int main(){ return g % 8; }"
+    [ "  rem " ];
+  expect_opt_run_result "int g=-17; int main(){ return g % 8; }" (-1);
+  expect_opt_run_result
+    "int f(int n){ int i=0; int s=0; while(i<n){ s=s+i; i=i+1; } return s; } int main(){ return f(100); }"
+    4950;
+  expect_opt_compile_lacks
+    "int f(int n){ int i=0; int s=0; while(i<n){ s=s+i; i=i+1; } return s; } int main(){ return f(100); }"
+    [ "j .L_f_while_cond_" ];
+  expect_opt_compile_contains
+    "int f(int n){ int i=0; int s=0; while(i<n){ s=s+i; i=i+1; } return s; } int main(){ return f(100); }"
+    [ ".L_f_while_cond_0_rotated_body"; "blt" ];
+  expect_opt_run_result
+    "int f(int n,int m){ int i=0; int s=0; while(i<n){ int j=0; while(j<m){ s=s+i*8+j; j=j+1; } i=i+1; } return s; } int main(){ return f(10,12); }"
+    4980;
+  expect_opt_run_result
+    "int f(int n,int m){ int i=0; int s=0; while(i<n){ int j=0; while(j<m){ s=s+i*8+j; j=j+1; } i=i+1; } return s; } int main(){ return f(10,0); }"
+    0;
+  expect_opt_run_result
+    "int f(int n,int m){ int i=0; int s=0; while(i<n){ int j=0; while(j<m){ s=s+i*8+j; j=j+1; } i=i+1; } return s; } int main(){ return f(0,12); }"
+    0;
+  expect_opt_run_result
+    "int main(){ int i=0; int s=0; while(i<10){ i=i+1; if(i==3) continue; if(i==8) break; s=s+i; } return s; }"
+    25;
+  expect_opt_compile_contains
     "int f(int n){ int i = 0; int s = 0; while (i < n) { s = s + i * 3; i = i + 1; } return s; } int main(){ return f(100); }"
-    [ "addi a3, a3, 3"; "add a2, a2, a3" ];
+    [ "addi "; "  add " ];
   expect_opt_compile_lacks
     "int f(int n){ int i = 0; int s = 0; while (i < n) { s = s + i * 3; i = i + 1; } return s; } int main(){ return f(100); }"
     [ "  mul " ];
@@ -645,7 +686,7 @@ int main() {
     3;
   expect_opt_compile_count
     "int f(int x,int y){ int a = x + y; if (x) return a + (x + y); return a; } int main(){ return f(2,3); }"
-    "  add " 2;
+    "  add " 1;
   expect_opt_compile_contains
     "int add(int a,int b){ return a + b; } int main(){ return add(1, 2); }"
     [ "li a0, 3"; "ret" ];

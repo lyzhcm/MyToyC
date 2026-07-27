@@ -96,6 +96,20 @@ let strength_reduced_mul target source imm =
       | None -> None)
   | _ -> None
 
+let emit_signed_div_pow2 target source amount =
+  if amount = 0 then emit_move target source
+  else
+    Printf.sprintf
+      "  srai t1, %s, 31\n  srli t1, t1, %d\n  add t1, %s, t1\n  srai %s, t1, %d\n"
+      source (32 - amount) source target amount
+
+let emit_signed_mod_pow2 target source amount =
+  if amount = 0 then Printf.sprintf "  li %s, 0\n" target
+  else
+    Printf.sprintf
+      "  srai t1, %s, 31\n  srli t1, t1, %d\n  add t1, %s, t1\n  srai t1, t1, %d\n  slli t1, t1, %d\n  sub %s, %s, t1\n"
+      source (32 - amount) source amount amount target source
+
 let save_area_size (allocation : Regalloc.allocation) use_frame_pointer =
   (List.length allocation.used_regs * 4) + 4
   + if use_frame_pointer then 4 else 0
@@ -265,6 +279,29 @@ let emit_binop allocation dest op lhs rhs =
           ^ rhs_load
           ^ Printf.sprintf "  mul %s, %s, %s\n" dest_tmp operand_reg rhs_tmp
           |> store_result)
+  | Ast.Div, operand, Ir.Imm imm when is_power_of_two imm ->
+      let operand_load, operand_reg = operand_reg allocation lhs_tmp operand in
+      operand_load
+      ^ emit_signed_div_pow2 dest_tmp operand_reg (log2 imm)
+      |> store_result
+  | Ast.Div, operand, Ir.Imm imm
+    when imm <> min_i32 && imm < 0 && is_power_of_two (-imm) ->
+      let operand_load, operand_reg = operand_reg allocation lhs_tmp operand in
+      operand_load
+      ^ emit_signed_div_pow2 dest_tmp operand_reg (log2 (-imm))
+      ^ Printf.sprintf "  neg %s, %s\n" dest_tmp dest_tmp
+      |> store_result
+  | Ast.Mod, operand, Ir.Imm imm when is_power_of_two imm ->
+      let operand_load, operand_reg = operand_reg allocation lhs_tmp operand in
+      operand_load
+      ^ emit_signed_mod_pow2 dest_tmp operand_reg (log2 imm)
+      |> store_result
+  | Ast.Mod, operand, Ir.Imm imm
+    when imm <> min_i32 && imm < 0 && is_power_of_two (-imm) ->
+      let operand_load, operand_reg = operand_reg allocation lhs_tmp operand in
+      operand_load
+      ^ emit_signed_mod_pow2 dest_tmp operand_reg (log2 (-imm))
+      |> store_result
   | Ast.LAnd, _, _ | Ast.LOr, _, _ ->
       let load = emit_load allocation lhs_tmp lhs ^ emit_load allocation rhs_tmp rhs in
       let instr =
@@ -435,9 +472,22 @@ let instr_uses_reg reg = function
   | Ir.Call (_, _, args) -> List.exists (operand_uses_reg reg) args
   | Ir.LoadParam _ | Ir.LoadGlobal _ | Ir.Label _ | Ir.Jump _ -> false
 
+let instr_defines_reg reg = function
+  | Ir.LoadParam (dest, _) | Ir.Move (dest, _) | Ir.Unary (dest, _, _)
+  | Ir.Binary (dest, _, _, _) | Ir.ShiftLeft (dest, _, _)
+  | Ir.LoadGlobal (dest, _) ->
+      dest = reg
+  | Ir.Call (Some dest, _, _) -> dest = reg
+  | Ir.Call (None, _, _) | Ir.StoreGlobal _ | Ir.Label _ | Ir.BranchZero _
+  | Ir.Jump _ | Ir.Return _ ->
+      false
+
 let rec reg_used_later reg = function
   | [] -> false
-  | instr :: rest -> instr_uses_reg reg instr || reg_used_later reg rest
+  | instr :: rest ->
+      if instr_uses_reg reg instr then true
+      else if instr_defines_reg reg instr then false
+      else reg_used_later reg rest
 
 let emit_branch_compare allocation op lhs rhs label =
   let emit_slti_branch operand imm branch_op =
@@ -497,6 +547,22 @@ let emit_instrs allocation use_frame use_frame_pointer body =
   let rec loop acc = function
     | Ir.LoadParam (dest, _) :: rest when not (reg_used_later dest rest) ->
         loop acc rest
+    | Ir.Move (tmp, operand) :: Ir.Move (dest, Ir.Reg source) :: rest
+      when tmp = source && not (reg_used_later tmp rest) ->
+        loop (emit_move_instr allocation dest operand :: acc) rest
+    | Ir.Unary (tmp, op, operand) :: Ir.Move (dest, Ir.Reg source) :: rest
+      when tmp = source && not (reg_used_later tmp rest) ->
+        loop (emit_unop allocation dest op operand :: acc) rest
+    | Ir.Binary (tmp, op, lhs, rhs) :: Ir.Move (dest, Ir.Reg source) :: rest
+      when tmp = source && not (reg_used_later tmp rest) ->
+        loop (emit_binop allocation dest op lhs rhs :: acc) rest
+    | Ir.ShiftLeft (tmp, operand, amount)
+      :: Ir.Move (dest, Ir.Reg source) :: rest
+      when tmp = source && not (reg_used_later tmp rest) ->
+        loop (emit_shift_left allocation dest operand amount :: acc) rest
+    | Ir.LoadGlobal (tmp, name) :: Ir.Move (dest, Ir.Reg source) :: rest
+      when tmp = source && not (reg_used_later tmp rest) ->
+        loop (emit_load_global allocation dest name :: acc) rest
     | Ir.Call (Some dest, name, args) :: Ir.Return (Ir.Reg result) :: rest
       when dest = result ->
         loop

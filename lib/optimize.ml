@@ -889,20 +889,36 @@ let loop_def_count counts reg =
   IntMap.find_opt reg counts |> Option.value ~default:0
 
 let iv_update_at cfg nodes index =
-  if index + 1 >= Array.length cfg.Cfg.instrs || not (IntSet.mem (index + 1) nodes)
-  then None
-  else
-    match (cfg.Cfg.instrs.(index), cfg.Cfg.instrs.(index + 1)) with
-    | Ir.Binary (tmp, Ast.Add, Ir.Reg iv, Ir.Imm step), Ir.Move (dest, Ir.Reg source)
-      when source = tmp && dest = iv ->
-        Some (iv, step)
-    | Ir.Binary (tmp, Ast.Add, Ir.Imm step, Ir.Reg iv), Ir.Move (dest, Ir.Reg source)
-      when source = tmp && dest = iv ->
-        Some (iv, step)
-    | Ir.Binary (tmp, Ast.Sub, Ir.Reg iv, Ir.Imm step), Ir.Move (dest, Ir.Reg source)
-      when source = tmp && dest = iv && step <> Int32.to_int Int32.min_int ->
-        Some (iv, -step)
-    | _ -> None
+  match cfg.Cfg.instrs.(index) with
+  | Ir.Binary (dest, Ast.Add, Ir.Reg iv, Ir.Imm step) when dest = iv ->
+      Some (iv, step)
+  | Ir.Binary (dest, Ast.Add, Ir.Imm step, Ir.Reg iv) when dest = iv ->
+      Some (iv, step)
+  | Ir.Binary (dest, Ast.Sub, Ir.Reg iv, Ir.Imm step)
+    when dest = iv && step <> Int32.to_int Int32.min_int ->
+      Some (iv, -step)
+  | _ ->
+      if
+        index + 1 >= Array.length cfg.Cfg.instrs
+        || not (IntSet.mem (index + 1) nodes)
+      then None
+      else
+        match (cfg.Cfg.instrs.(index), cfg.Cfg.instrs.(index + 1)) with
+        | ( Ir.Binary (tmp, Ast.Add, Ir.Reg iv, Ir.Imm step),
+            Ir.Move (dest, Ir.Reg source) )
+          when source = tmp && dest = iv ->
+            Some (iv, step)
+        | ( Ir.Binary (tmp, Ast.Add, Ir.Imm step, Ir.Reg iv),
+            Ir.Move (dest, Ir.Reg source) )
+          when source = tmp && dest = iv ->
+            Some (iv, step)
+        | ( Ir.Binary (tmp, Ast.Sub, Ir.Reg iv, Ir.Imm step),
+            Ir.Move (dest, Ir.Reg source) )
+          when source = tmp
+               && dest = iv
+               && step <> Int32.to_int Int32.min_int ->
+            Some (iv, -step)
+        | _ -> None
 
 let loop_iv_updates cfg nodes =
   IntSet.fold
@@ -1097,6 +1113,52 @@ let eliminate_dead_loops body =
   in
   fix body
 
+let assignment_producer_dest = function
+  | Ir.Move (dest, _) | Ir.Unary (dest, _, _) | Ir.Binary (dest, _, _, _)
+  | Ir.ShiftLeft (dest, _, _) | Ir.LoadGlobal (dest, _) ->
+      Some dest
+  | Ir.Call (Some dest, _, _) -> Some dest
+  | Ir.LoadParam _ | Ir.Call (None, _, _) | Ir.StoreGlobal _ | Ir.Label _
+  | Ir.BranchZero _ | Ir.Jump _ | Ir.Return _ ->
+      None
+
+let retarget_assignment_producer dest = function
+  | Ir.Move (_, operand) -> Ir.Move (dest, operand)
+  | Ir.Unary (_, op, operand) -> Ir.Unary (dest, op, operand)
+  | Ir.Binary (_, op, lhs, rhs) -> Ir.Binary (dest, op, lhs, rhs)
+  | Ir.ShiftLeft (_, operand, amount) -> Ir.ShiftLeft (dest, operand, amount)
+  | Ir.LoadGlobal (_, name) -> Ir.LoadGlobal (dest, name)
+  | Ir.Call (Some _, name, args) -> Ir.Call (Some dest, name, args)
+  | instr -> instr
+
+let fold_assignment_temps_once body =
+  let cfg = Cfg.of_instrs body in
+  let liveness = Liveness.analyze cfg in
+  let rec loop index acc = function
+    | producer :: Ir.Move (dest, Ir.Reg source) :: rest -> (
+        match assignment_producer_dest producer with
+        | Some tmp
+          when tmp = source
+               && tmp <> dest
+               && not
+                    (Liveness.IntSet.mem tmp
+                       liveness.Liveness.live_out.(index + 1)) ->
+            loop (index + 2)
+              (retarget_assignment_producer dest producer :: acc)
+              rest
+        | _ -> loop (index + 1) (producer :: acc) (Ir.Move (dest, Ir.Reg source) :: rest))
+    | instr :: rest -> loop (index + 1) (instr :: acc) rest
+    | [] -> List.rev acc
+  in
+  loop 0 [] body
+
+let fold_assignment_temps body =
+  let rec fix body =
+    let next = fold_assignment_temps_once body in
+    if next = body then body else fix next
+  in
+  fix body
+
 let cleanup_control_flow body =
   body
   |> remove_redundant_jumps
@@ -1108,6 +1170,7 @@ let optimize_body body =
   let rec fix body =
     let next =
       body
+      |> fold_assignment_temps
       |> optimize_instrs
       |> rewrite_with_constants
       |> cleanup_control_flow
@@ -1151,6 +1214,115 @@ let max_reg_instr current = function
 
 let max_reg_body body =
   List.fold_left max_reg_instr (-1) body
+
+let rotatable_condition_instr = function
+  | Ir.Move _ | Ir.Unary _ | Ir.Binary _ | Ir.ShiftLeft _ | Ir.LoadGlobal _ ->
+      true
+  | Ir.LoadParam _ | Ir.StoreGlobal _ | Ir.Call _ | Ir.Label _
+  | Ir.BranchZero _ | Ir.Jump _ | Ir.Return _ ->
+      false
+
+let labels_in_body body =
+  List.fold_left
+    (fun labels -> function
+      | Ir.Label label -> StringSet.add label labels
+      | _ -> labels)
+    StringSet.empty body
+
+let rotate_simple_loops_body body =
+  let next_reg = ref (max_reg_body body + 1) in
+  let used_labels = ref (labels_in_body body) in
+  let fresh_reg () =
+    let reg = !next_reg in
+    incr next_reg;
+    reg
+  in
+  let rec fresh_label base suffix =
+    let candidate = base ^ suffix in
+    if StringSet.mem candidate !used_labels then fresh_label candidate "_next"
+    else (
+      used_labels := StringSet.add candidate !used_labels;
+      candidate)
+  in
+  let split_condition instrs =
+    let rec loop acc = function
+      | Ir.BranchZero (Ir.Reg _ as condition, end_label) :: rest ->
+          let condition_code = List.rev acc in
+          if List.for_all rotatable_condition_instr condition_code then
+            Some (condition_code, condition, end_label, rest)
+          else None
+      | instr :: rest when rotatable_condition_instr instr ->
+          loop (instr :: acc) rest
+      | _ -> None
+    in
+    loop [] instrs
+  in
+  let split_backedge condition_label end_label instrs =
+    let rec loop acc = function
+      | Ir.Jump target :: Ir.Label label :: rest
+        when target = condition_label && label = end_label ->
+          Some (List.rev acc, rest)
+      | instr :: rest -> loop (instr :: acc) rest
+      | [] -> None
+    in
+    loop [] instrs
+  in
+  let inverse_comparison = function
+    | Ast.Lt -> Some Ast.Ge
+    | Ast.Gt -> Some Ast.Le
+    | Ast.Le -> Some Ast.Gt
+    | Ast.Ge -> Some Ast.Lt
+    | Ast.Eq -> Some Ast.Ne
+    | Ast.Ne -> Some Ast.Eq
+    | Ast.Add | Ast.Sub | Ast.Mul | Ast.Div | Ast.Mod | Ast.LAnd | Ast.LOr ->
+        None
+  in
+  let repeat_condition condition_code condition repeat body_label =
+    match (condition, List.rev condition_code) with
+    | Ir.Reg condition_reg, Ir.Binary (dest, op, lhs, rhs) :: reversed_prefix
+      when dest = condition_reg -> (
+        match inverse_comparison op with
+        | Some inverse ->
+            List.rev reversed_prefix
+            @ [ Ir.Binary (repeat, inverse, lhs, rhs);
+                Ir.BranchZero (Ir.Reg repeat, body_label) ]
+        | None ->
+            condition_code
+            @ [ Ir.Binary (repeat, Ast.Eq, condition, Ir.Imm 0);
+                Ir.BranchZero (Ir.Reg repeat, body_label) ])
+    | _ ->
+        condition_code
+        @ [ Ir.Binary (repeat, Ast.Eq, condition, Ir.Imm 0);
+            Ir.BranchZero (Ir.Reg repeat, body_label) ]
+  in
+  let rec rotate = function
+    | Ir.Label condition_label :: rest as instrs -> (
+        match split_condition rest with
+        | Some (condition_code, condition, end_label, after_condition) -> (
+            match split_backedge condition_label end_label after_condition with
+            | Some (loop_body, after_loop) ->
+                let body_label = fresh_label condition_label "_rotated_body" in
+                let repeat = fresh_reg () in
+                let rotated_body = rotate loop_body in
+                Ir.Label condition_label
+                :: (condition_code
+                   @ [ Ir.BranchZero (condition, end_label); Ir.Label body_label ]
+                   @ rotated_body
+                   @ repeat_condition condition_code condition repeat body_label
+                   @ [ Ir.Label end_label ]
+                   @ rotate after_loop)
+            | None -> (
+                match instrs with
+                | instr :: rest -> instr :: rotate rest
+                | [] -> []))
+        | None -> (
+            match instrs with
+            | instr :: rest -> instr :: rotate rest
+            | [] -> []))
+    | instr :: rest -> instr :: rotate rest
+    | [] -> []
+  in
+  rotate body
 
 let inline_blocker = function
   | Ir.Call _ | Ir.Label _ | Ir.BranchZero _ | Ir.Jump _ -> true
@@ -1345,7 +1517,8 @@ let rewrite_tail_recursion (func : Ir.func) =
     { func with Ir.body = List.map (fun (index, dest) -> Ir.LoadParam (dest, index)) params @ [ Ir.Label label ] @ rewritten }
 let optimize_func func =
   let func = rewrite_tail_recursion func in
-  { func with Ir.body = optimize_body func.Ir.body }
+  let body = rotate_simple_loops_body func.Ir.body in
+  { func with Ir.body = optimize_body body }
 
 let run ~enabled (program : Ir.program) =
   if not enabled then program

@@ -10,6 +10,8 @@ type instr =
   | Sub of string * string * string
   | Mul of string * string * string
   | Slli of string * string * int
+  | Srai of string * string * int
+  | Srli of string * string * int
   | Slti of string * string * int
   | Div of string * string * string
   | Rem of string * string * string
@@ -84,6 +86,8 @@ let parse_instruction line =
   | "sub", [ rd; rs1; rs2 ] -> Sub (rd, rs1, rs2)
   | "mul", [ rd; rs1; rs2 ] -> Mul (rd, rs1, rs2)
   | "slli", [ rd; rs; amount ] -> Slli (rd, rs, parse_int amount)
+  | "srai", [ rd; rs; amount ] -> Srai (rd, rs, parse_int amount)
+  | "srli", [ rd; rs; amount ] -> Srli (rd, rs, parse_int amount)
   | "slti", [ rd; rs; imm ] -> Slti (rd, rs, parse_int imm)
   | "div", [ rd; rs1; rs2 ] -> Div (rd, rs1, rs2)
   | "rem", [ rd; rs1; rs2 ] -> Rem (rd, rs1, rs2)
@@ -239,6 +243,14 @@ let run ?(max_steps = 1000000) assembly =
         advance ()
     | Slli (rd, rs, amount) ->
         set_reg regs rd (Int64.shift_left (get_reg regs rs) amount);
+        advance ()
+    | Srai (rd, rs, amount) ->
+        set_reg regs rd (Int64.shift_right (get_reg regs rs) amount);
+        advance ()
+    | Srli (rd, rs, amount) ->
+        let value = get_reg regs rs in
+        let unsigned = if value < 0L then Int64.add value mask32 else value in
+        set_reg regs rd (Int64.shift_right_logical unsigned amount);
         advance ()
     | Slti (rd, rs, imm) ->
         set_reg regs rd (if get_reg regs rs < Int64.of_int imm then 1L else 0L);
