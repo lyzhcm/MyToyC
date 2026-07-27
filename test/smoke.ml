@@ -649,6 +649,33 @@ int main() {
     "int main(){ int i=0; int s=0; while(i<1000){ s=s+i; i=i+1; } return s; }"
     [ "slti t1" ];
   expect_opt_run_result
+    "int main(){ int i=0; int s=0; while(i<16){ s=s+i; i=i+1; } return s; }"
+    120;
+  expect_opt_compile_count
+    "int main(){ int i=0; int s=0; while(i<16){ s=s+i; i=i+1; } return s; }"
+    "addi " 2;
+  expect_opt_run_result
+    "int main(){ int i=0; int s=0; while(i<15){ s=s+i; i=i+1; } return s; }"
+    105;
+  expect_opt_compile_count
+    "int main(){ int i=0; int s=0; while(i<15){ s=s+i; i=i+1; } return s; }"
+    "addi " 1;
+  expect_opt_run_result
+    "int main(){ int i=16; int s=0; while(i>0){ s=s+i; i=i-1; } return s; }"
+    136;
+  expect_opt_run_result
+    "int main(){ int i=0; int s=0; while(i<16){ s=s+i; i=i+2; } return s; }"
+    56;
+  expect_opt_run_result
+    "int main(){ int i=0; int s=0; while(i<=15){ s=s+i; i=i+1; } return s; }"
+    120;
+  expect_opt_run_result
+    "int main(){ int i=0; int s=0; while(i<16){ int j=0; while(j<16){ s=s+i*8+j; j=j+1; } i=i+1; } return s; }"
+    17280;
+  expect_opt_run_result
+    "int g=1; int main(){ int i=0; if(g) i=1; else i=0; int s=0; while(i<16){ s=s+i; i=i+1; } return s; }"
+    120;
+  expect_opt_run_result
     "int f(int n,int m){ int i=0; int s=0; while(i<n){ int j=0; while(j<m){ s=s+i*8+j; j=j+1; } i=i+1; } return s; } int main(){ return f(10,12); }"
     4980;
   expect_opt_run_result

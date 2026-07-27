@@ -1442,6 +1442,295 @@ let rotate_simple_loops_body body =
   in
   rotate body
 
+let static_loop_trip_count inverse_op start bound step =
+  let start = Int64.of_int start in
+  let bound = Int64.of_int bound in
+  let step = Int64.of_int step in
+  let ceil_div positive stride =
+    Int64.div Int64.(add positive (sub stride 1L)) stride
+  in
+  let trip =
+    if step > 0L then
+      let distance =
+        match inverse_op with
+        | Ast.Ge -> Int64.sub bound start
+        | Ast.Gt -> Int64.add (Int64.sub bound start) 1L
+        | _ -> 0L
+      in
+      if distance <= 0L then 0L else ceil_div distance step
+    else if step < 0L then
+      let stride = Int64.neg step in
+      let distance =
+        match inverse_op with
+        | Ast.Le -> Int64.sub start bound
+        | Ast.Lt -> Int64.add (Int64.sub start bound) 1L
+        | _ -> 0L
+      in
+      if distance <= 0L then 0L else ceil_div distance stride
+    else 0L
+  in
+  let final_value = Int64.add start (Int64.mul trip step) in
+  if
+    trip <= 0L
+    || final_value < Int64.of_int32 Int32.min_int
+    || final_value > Int64.of_int32 Int32.max_int
+  then None
+  else Some trip
+
+let unrollable_loop_instr = function
+  | Ir.Move _ | Ir.Unary _ | Ir.Binary _ | Ir.ShiftLeft _
+  | Ir.LoadGlobal _ | Ir.StoreGlobal _ ->
+      true
+  | Ir.LoadParam _ | Ir.Call _ | Ir.Label _ | Ir.BranchZero _ | Ir.Jump _
+  | Ir.Return _ ->
+      false
+
+let unroll_static_loops body =
+  let cfg = Cfg.of_instrs body in
+  let count = Array.length cfg.Cfg.instrs in
+  let doms = dominators cfg in
+  let def_counts = definition_counts body in
+  let next_reg = ref (max_reg_body body + 1) in
+  let fresh_reg () =
+    let reg = !next_reg in
+    incr next_reg;
+    reg
+  in
+  let find_start header iv =
+    let rec search index =
+      if index < 0 then None
+      else
+        match instr_def cfg.Cfg.instrs.(index) with
+        | Some dest when dest = iv -> (
+            match cfg.Cfg.instrs.(index) with
+            | Ir.Move (_, Ir.Imm start) -> Some start
+            | _ -> None)
+        | _ -> search (index - 1)
+    in
+    search (header - 1)
+  in
+  let update_step iv = function
+    | Ir.Binary (dest, Ast.Add, Ir.Reg source, Ir.Imm step)
+      when dest = iv && source = iv && step > 0 ->
+        Some step
+    | Ir.Binary (dest, Ast.Add, Ir.Imm step, Ir.Reg source)
+      when dest = iv && source = iv && step > 0 ->
+        Some step
+    | Ir.Binary (dest, Ast.Sub, Ir.Reg source, Ir.Imm step)
+      when dest = iv && source = iv && step > 0 ->
+        Some (-step)
+    | _ -> None
+  in
+  let choose_factor trip body_size =
+    if body_size <= 10 && Int64.rem trip 8L = 0L then Some 8
+    else if body_size <= 20 && Int64.rem trip 4L = 0L then Some 4
+    else if body_size <= 30 && Int64.rem trip 2L = 0L then Some 2
+    else None
+  in
+  let update = function
+    | Ir.Binary (dest, Ast.Add, Ir.Reg source, Ir.Imm step)
+      when dest = source ->
+        Some (dest, step)
+    | Ir.Binary (dest, Ast.Add, Ir.Imm step, Ir.Reg source)
+      when dest = source ->
+        Some (dest, step)
+    | Ir.Binary (dest, Ast.Sub, Ir.Reg source, Ir.Imm step)
+      when dest = source && step <> Int32.to_int Int32.min_int ->
+        Some (dest, -step)
+    | _ -> None
+  in
+  let summarize_unrolled_body factor iv iteration_body =
+    let add_step current = function
+      | Ir.Binary (dest, Ast.Add, Ir.Reg lhs, operand) when lhs = current ->
+          Some (dest, operand)
+      | Ir.Binary (dest, Ast.Add, operand, Ir.Reg rhs) when rhs = current ->
+          Some (dest, operand)
+      | _ -> None
+    in
+    let rec follow_chain accumulator current operands = function
+      | instr :: rest -> (
+          match add_step current instr with
+          | Some (dest, operand) ->
+              follow_chain accumulator dest (operand :: operands) rest
+          | None ->
+              if current = accumulator then
+                Some (List.rev operands, instr :: rest)
+              else None)
+      | [] ->
+          if current = accumulator then Some (List.rev operands, []) else None
+    in
+    let reduction_chain =
+      match iteration_body with
+      | Ir.Binary (dest, Ast.Add, Ir.Reg lhs, Ir.Reg rhs) :: rest ->
+          [ (lhs, Ir.Reg rhs); (rhs, Ir.Reg lhs) ]
+          |> List.find_map (fun (accumulator, operand) ->
+                 follow_chain accumulator dest [ operand ] rest
+                 |> Option.map (fun (operands, rest) ->
+                        (accumulator, operands, rest)))
+      | Ir.Binary (dest, Ast.Add, Ir.Reg lhs, (Ir.Imm _ as operand)) :: rest ->
+          follow_chain lhs dest [ operand ] rest
+          |> Option.map (fun (operands, rest) -> (lhs, operands, rest))
+      | Ir.Binary (dest, Ast.Add, (Ir.Imm _ as operand), Ir.Reg rhs) :: rest ->
+          follow_chain rhs dest [ operand ] rest
+          |> Option.map (fun (operands, rest) -> (rhs, operands, rest))
+      | _ -> None
+    in
+    match reduction_chain with
+    | None -> None
+    | Some (accumulator, operands, update_instrs) ->
+        let updates =
+          List.fold_left
+            (fun updates instr ->
+              match (updates, update instr) with
+              | Some updates, Some (reg, step) when not (IntMap.mem reg updates) ->
+                  Some (IntMap.add reg step updates)
+              | _ -> None)
+            (Some IntMap.empty) update_instrs
+        in
+        (match updates with
+        | None -> None
+        | Some updates
+          when operands = []
+               || IntMap.mem accumulator updates
+               || not (IntMap.mem iv updates)
+               || List.exists
+                    (function
+                      | Ir.Reg reg -> reg = accumulator
+                      | Ir.Imm _ -> false)
+                    operands ->
+            None
+        | Some updates ->
+            let shift = log2 factor in
+            let triangular = factor * (factor - 1) / 2 in
+            let offset =
+              List.fold_left
+                (fun offset -> function
+                  | Ir.Imm value -> offset + (factor * value)
+                  | Ir.Reg reg ->
+                      let step =
+                        IntMap.find_opt reg updates |> Option.value ~default:0
+                      in
+                      offset + (triangular * step))
+                0 operands
+              |> i32
+            in
+            let contributions =
+              operands
+              |> List.filter_map (function
+                   | Ir.Imm _ -> None
+                   | Ir.Reg reg ->
+                       let scaled = fresh_reg () in
+                       Some
+                         [ Ir.ShiftLeft (scaled, Ir.Reg reg, shift);
+                           Ir.Binary
+                             (accumulator, Ast.Add, Ir.Reg accumulator, Ir.Reg scaled)
+                         ])
+              |> List.concat
+            in
+            let add_offset =
+              if offset = 0 then []
+              else
+                [ Ir.Binary
+                    (accumulator, Ast.Add, Ir.Reg accumulator, Ir.Imm offset) ]
+            in
+            let aggregated_updates =
+              List.filter_map
+                (fun instr ->
+                  match update instr with
+                  | Some (reg, step) ->
+                      Some
+                        (Ir.Binary
+                           ( reg,
+                             Ast.Add,
+                             Ir.Reg reg,
+                             Ir.Imm (i32 (step * factor)) ))
+                  | None -> None)
+                update_instrs
+            in
+            Some (contributions @ add_offset @ aggregated_updates))
+  in
+  let candidate header latch =
+    if latch - header < 3 then None
+    else
+      let body_size = latch - header - 2 in
+      let iteration_body =
+        Array.sub cfg.Cfg.instrs (header + 1) body_size |> Array.to_list
+      in
+      match
+        ( cfg.Cfg.instrs.(header),
+          List.rev iteration_body,
+          cfg.Cfg.instrs.(latch - 1),
+          cfg.Cfg.instrs.(latch) )
+      with
+      | ( Ir.Label header_label,
+          update :: _,
+          Ir.Binary (condition, inverse_op, Ir.Reg iv, Ir.Imm bound),
+          Ir.BranchZero (Ir.Reg branch_condition, target) )
+        when condition = branch_condition
+             && target = header_label
+             && List.for_all unrollable_loop_instr iteration_body ->
+          let iv_definitions =
+            List.fold_left
+              (fun definitions instr ->
+                match instr_def instr with
+                | Some dest when dest = iv -> definitions + 1
+                | _ -> definitions)
+              0 iteration_body
+          in
+          if
+            iv_definitions <> 1
+            || Option.value (IntMap.find_opt iv def_counts) ~default:0 <> 2
+          then None
+          else (
+            match (update_step iv update, find_start header iv) with
+            | Some step, Some start -> (
+                match static_loop_trip_count inverse_op start bound step with
+                | Some trip -> (
+                    match choose_factor trip body_size with
+                    | Some factor ->
+                        let expanded =
+                          match summarize_unrolled_body factor iv iteration_body with
+                          | Some summarized -> summarized
+                          | None ->
+                              List.init factor (fun _ -> iteration_body)
+                              |> List.concat
+                        in
+                        Some
+                          ( latch,
+                            [ cfg.Cfg.instrs.(header) ]
+                            @ expanded
+                            @ [ cfg.Cfg.instrs.(latch - 1);
+                                cfg.Cfg.instrs.(latch) ] )
+                    | None -> None)
+                | None -> None)
+            | _ -> None)
+      | _ -> None
+  in
+  let replacements =
+    List.init count (fun index ->
+        cfg.Cfg.succs.(index)
+        |> List.filter_map (fun header ->
+               if dominates doms header index then
+                 match candidate header index with
+                 | Some replacement -> Some (header, replacement)
+                 | None -> None
+               else None))
+    |> List.concat
+    |> List.fold_left
+         (fun replacements (header, replacement) ->
+           IntMap.add header replacement replacements)
+         IntMap.empty
+  in
+  let rec rebuild index acc =
+    if index >= count then List.rev acc
+    else
+      match IntMap.find_opt index replacements with
+      | Some (latch, replacement) ->
+          rebuild (latch + 1) (List.rev_append replacement acc)
+      | None -> rebuild (index + 1) (cfg.Cfg.instrs.(index) :: acc)
+  in
+  rebuild 0 []
+
 let materialize_loop_bound_once body =
   let cfg = Cfg.of_instrs body in
   let count = Array.length cfg.Cfg.instrs in
@@ -1758,6 +2047,9 @@ let run ~enabled (program : Ir.program) =
              if body_has_call func.Ir.body then func
              else
                { func with
-                 Ir.body = materialize_loop_bounds func.Ir.body })
+                 Ir.body =
+                   func.Ir.body
+                   |> unroll_static_loops
+                   |> materialize_loop_bounds })
     in
     { program with Ir.funcs = funcs }
