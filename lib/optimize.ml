@@ -761,13 +761,14 @@ let pure_hoistable_instr = function
   | Ir.BranchZero _ | Ir.Jump _ | Ir.Return _ ->
       false
 
-let loop_blocks_global_loads cfg nodes =
-  IntSet.exists
-    (fun node ->
+let loop_global_effects cfg nodes =
+  IntSet.fold
+    (fun node (written, has_call) ->
       match cfg.Cfg.instrs.(node) with
-      | Ir.StoreGlobal _ | Ir.Call _ -> true
-      | _ -> false)
-    nodes
+      | Ir.StoreGlobal (name, _) -> (StringSet.add name written, has_call)
+      | Ir.Call _ -> (written, true)
+      | _ -> (written, has_call))
+    nodes (StringSet.empty, false)
 
 let instr_operands = function
   | Ir.Move (_, operand) | Ir.Unary (_, _, operand)
@@ -811,7 +812,7 @@ let licm_once body =
   let try_loop (header, latch) =
     let nodes = natural_loop cfg header latch in
     let defs = loop_defs cfg nodes in
-    let can_hoist_global_loads = not (loop_blocks_global_loads cfg nodes) in
+    let written_globals, loop_has_call = loop_global_effects cfg nodes in
     let invariant_defs = ref IntSet.empty in
     let hoisted = ref [] in
     let hoisted_indices = ref IntSet.empty in
@@ -826,7 +827,9 @@ let licm_once body =
             when (pure_hoistable_instr instr
                  ||
                  match instr with
-                 | Ir.LoadGlobal _ -> can_hoist_global_loads
+                 | Ir.LoadGlobal (_, name) ->
+                     (not loop_has_call)
+                     && not (StringSet.mem name written_globals)
                  | _ -> false)
                  && single_definition def_counts dest
                  && List.for_all (operand_invariant defs !invariant_defs)
@@ -1054,6 +1057,120 @@ let strength_reduce_iv body =
   in
   fix body
 
+let promote_loop_globals_once body =
+  let cfg = Cfg.of_instrs body in
+  let count = Array.length cfg.Cfg.instrs in
+  let doms = dominators cfg in
+  let backedges =
+    List.init count (fun index ->
+        cfg.Cfg.succs.(index)
+        |> List.filter_map (fun succ ->
+               if dominates doms succ index then Some (succ, index) else None))
+    |> List.concat
+  in
+  let try_loop (header, latch) =
+    let nodes = natural_loop cfg header latch in
+    let exits =
+      IntSet.fold
+        (fun node exits ->
+          List.fold_left
+            (fun exits succ ->
+              if IntSet.mem succ nodes then exits else IntSet.add succ exits)
+            exits cfg.Cfg.succs.(node))
+        nodes IntSet.empty
+    in
+    let exiting_nodes =
+      IntSet.filter
+        (fun node ->
+          List.exists
+            (fun succ -> not (IntSet.mem succ nodes))
+            cfg.Cfg.succs.(node))
+        nodes
+    in
+    let has_unsafe_control =
+      IntSet.exists
+        (fun node ->
+          match cfg.Cfg.instrs.(node) with
+          | Ir.Call _ | Ir.Return _ -> true
+          | _ -> false)
+        nodes
+    in
+    let written_globals =
+      IntSet.fold
+        (fun node globals ->
+          match cfg.Cfg.instrs.(node) with
+          | Ir.StoreGlobal (name, _) -> StringSet.add name globals
+          | _ -> globals)
+        nodes StringSet.empty
+    in
+    match
+      ( cfg.Cfg.instrs.(header),
+        cfg.Cfg.instrs.(latch),
+        IntSet.elements exits,
+        IntSet.elements exiting_nodes )
+    with
+    | ( Ir.Label _,
+        Ir.BranchZero _,
+        [ exit ],
+        [ exiting_node ] )
+      when exiting_node = latch
+           && exit = latch + 1
+           && exit < count
+           && not has_unsafe_control
+           && not (StringSet.is_empty written_globals) ->
+        Some (header, latch, nodes, StringSet.elements written_globals)
+    | _ -> None
+  in
+  match List.find_map try_loop backedges with
+  | None -> body
+  | Some (header, latch, nodes, globals) ->
+      let next_reg = ref (max_reg_body_for_iv body + 1) in
+      let caches =
+        List.fold_left
+          (fun caches name ->
+            let cache = !next_reg in
+            incr next_reg;
+            StringMap.add name cache caches)
+          StringMap.empty globals
+      in
+      let cache_for name =
+        match StringMap.find_opt name caches with
+        | Some cache -> cache
+        | None -> Diagnostic.fail "internal error: missing promoted global"
+      in
+      let loads =
+        List.map (fun name -> Ir.LoadGlobal (cache_for name, name)) globals
+      in
+      let stores =
+        List.map
+          (fun name -> Ir.StoreGlobal (name, Ir.Reg (cache_for name)))
+          globals
+      in
+      cfg.Cfg.instrs
+      |> Array.to_list
+      |> List.mapi (fun index instr ->
+             let instr =
+               if IntSet.mem index nodes then
+                 match instr with
+                 | Ir.LoadGlobal (dest, name) when StringMap.mem name caches ->
+                     Ir.Move (dest, Ir.Reg (cache_for name))
+                 | Ir.StoreGlobal (name, operand) when StringMap.mem name caches ->
+                     Ir.Move (cache_for name, operand)
+                 | _ -> instr
+               else instr
+             in
+             if index = header then loads @ [ instr ]
+             else if index = latch then [ instr ] @ stores
+             else [ instr ])
+      |> List.concat
+
+let promote_loop_globals body =
+  let rec fix body =
+    let next = promote_loop_globals_once body in
+    if next = body then body else fix next
+  in
+  fix body
+
 let loop_has_side_effect cfg nodes =
   IntSet.exists
     (fun node ->
@@ -1176,6 +1293,7 @@ let optimize_body body =
       |> cleanup_control_flow
       |> global_cse
       |> licm
+      |> promote_loop_globals
       |> strength_reduce_iv
       |> eliminate_dead_loops
       |> eliminate_dead_defs
@@ -1324,21 +1442,111 @@ let rotate_simple_loops_body body =
   in
   rotate body
 
+let materialize_loop_bound_once body =
+  let cfg = Cfg.of_instrs body in
+  let count = Array.length cfg.Cfg.instrs in
+  let doms = dominators cfg in
+  let backedges =
+    List.init count (fun index ->
+        cfg.Cfg.succs.(index)
+        |> List.filter_map (fun succ ->
+               if dominates doms succ index then Some (succ, index) else None))
+    |> List.concat
+  in
+  let comparison_with_immediate = function
+    | Ir.Binary (dest, (Ast.Lt | Ast.Gt | Ast.Le | Ast.Ge as op), lhs, Ir.Imm imm) ->
+        Some (dest, op, lhs, imm, true)
+    | Ir.Binary (dest, (Ast.Lt | Ast.Gt | Ast.Le | Ast.Ge as op), Ir.Imm imm, rhs) ->
+        Some (dest, op, rhs, imm, false)
+    | Ir.Binary (dest, (Ast.Eq | Ast.Ne as op), lhs, Ir.Imm imm) when imm <> 0 ->
+        Some (dest, op, lhs, imm, true)
+    | Ir.Binary (dest, (Ast.Eq | Ast.Ne as op), Ir.Imm imm, rhs) when imm <> 0 ->
+        Some (dest, op, rhs, imm, false)
+    | _ -> None
+  in
+  let candidate (header, latch) =
+    if latch = 0 then None
+    else
+      match
+        ( cfg.Cfg.instrs.(header),
+          cfg.Cfg.instrs.(latch),
+          comparison_with_immediate cfg.Cfg.instrs.(latch - 1) )
+      with
+      | ( Ir.Label _,
+          Ir.BranchZero (Ir.Reg condition, _),
+          Some (dest, op, operand, imm, immediate_on_rhs) )
+        when condition = dest ->
+          Some
+            ( header,
+              latch - 1,
+              dest,
+              op,
+              operand,
+              imm,
+              immediate_on_rhs )
+      | _ -> None
+  in
+  match List.find_map candidate backedges with
+  | None -> body
+  | Some
+      ( header,
+        comparison_index,
+        dest,
+        op,
+        operand,
+        imm,
+        immediate_on_rhs ) ->
+      let bound = max_reg_body body + 1 in
+      cfg.Cfg.instrs
+      |> Array.to_list
+      |> List.mapi (fun index instr ->
+             if index = header then [ Ir.Move (bound, Ir.Imm imm); instr ]
+             else if index = comparison_index then
+               if immediate_on_rhs then
+                 [ Ir.Binary (dest, op, operand, Ir.Reg bound) ]
+               else [ Ir.Binary (dest, op, Ir.Reg bound, operand) ]
+             else [ instr ])
+      |> List.concat
+
+let materialize_loop_bounds body =
+  let rec fix body =
+    let next = materialize_loop_bound_once body in
+    if next = body then body else fix next
+  in
+  fix body
+
+let body_has_call body =
+  List.exists
+    (function
+      | Ir.Call _ -> true
+      | _ -> false)
+    body
+
 let inline_blocker = function
-  | Ir.Call _ | Ir.Label _ | Ir.BranchZero _ | Ir.Jump _ -> true
+  | Ir.Call _ -> true
   | _ -> false
 
 let inline_cost body =
   List.fold_left
     (fun cost -> function
-      | Ir.LoadParam _ | Ir.Return _ -> cost
+      | Ir.LoadParam _ | Ir.Label _ | Ir.Return _ -> cost
       | _ -> cost + 1)
     0 body
 
+let has_backedge body =
+  let cfg = Cfg.of_instrs body in
+  let doms = dominators cfg in
+  cfg.Cfg.succs
+  |> Array.to_list
+  |> List.mapi (fun index succs -> (index, succs))
+  |> List.exists (fun (index, succs) ->
+         List.exists (fun succ -> dominates doms succ index) succs)
+
 let inline_candidate (func : Ir.func) =
   func.Ir.name <> "main"
-  && inline_cost func.Ir.body <= 20
+  && inline_cost func.Ir.body <= 40
   && not (List.exists inline_blocker func.Ir.body)
+  && not (has_backedge func.Ir.body)
 
 let build_inline_candidates funcs =
   List.fold_left
@@ -1354,72 +1562,90 @@ let subst_operand reg_values = function
       | Some operand -> operand
       | None -> Diagnostic.fail "internal error: missing inline operand")
 
-let inline_call next_reg (callee : Ir.func) dest args =
+let inline_call next_reg fresh_label (callee : Ir.func) dest args =
   let fresh () =
     let reg = !next_reg in
     incr next_reg;
     reg
   in
-  let define reg operand reg_values =
-    IntMap.add reg operand reg_values
+  let reg_values =
+    List.init (max_reg_body callee.Ir.body + 1) (fun reg -> (reg, Ir.Reg (fresh ())))
+    |> List.fold_left
+         (fun values (reg, operand) -> IntMap.add reg operand values)
+         IntMap.empty
   in
-  let rec lower reg_values acc = function
-    | [] -> List.rev acc
-    | Ir.LoadParam (reg, index) :: rest ->
-        let arg = List.nth args index in
-        lower (define reg arg reg_values) acc rest
-    | Ir.Move (reg, operand) :: rest ->
-        let dest = fresh () in
-        let operand = subst_operand reg_values operand in
-        lower (define reg (Ir.Reg dest) reg_values) (Ir.Move (dest, operand) :: acc) rest
-    | Ir.Unary (reg, op, operand) :: rest ->
-        let dest = fresh () in
-        let operand = subst_operand reg_values operand in
-        lower (define reg (Ir.Reg dest) reg_values)
-          (Ir.Unary (dest, op, operand) :: acc)
-          rest
-    | Ir.Binary (reg, op, lhs, rhs) :: rest ->
-        let dest = fresh () in
-        let lhs = subst_operand reg_values lhs in
-        let rhs = subst_operand reg_values rhs in
-        lower (define reg (Ir.Reg dest) reg_values)
-          (Ir.Binary (dest, op, lhs, rhs) :: acc)
-          rest
-    | Ir.ShiftLeft (reg, operand, amount) :: rest ->
-        let dest = fresh () in
-        let operand = subst_operand reg_values operand in
-        lower (define reg (Ir.Reg dest) reg_values)
-          (Ir.ShiftLeft (dest, operand, amount) :: acc)
-          rest
-    | Ir.LoadGlobal (reg, name) :: rest ->
-        let dest = fresh () in
-        lower (define reg (Ir.Reg dest) reg_values)
-          (Ir.LoadGlobal (dest, name) :: acc)
-          rest
-    | Ir.StoreGlobal (name, operand) :: rest ->
-        let operand = subst_operand reg_values operand in
-        lower reg_values (Ir.StoreGlobal (name, operand) :: acc) rest
-    | Ir.Return operand :: _ ->
-        let operand = subst_operand reg_values operand in
-        let ret =
+  let subst_reg reg =
+    match IntMap.find_opt reg reg_values with
+    | Some (Ir.Reg mapped) -> mapped
+    | _ -> Diagnostic.fail "internal error: missing inline register"
+  in
+  let label_values =
+    List.fold_left
+      (fun labels -> function
+        | Ir.Label label -> StringMap.add label (fresh_label label) labels
+        | _ -> labels)
+      StringMap.empty callee.Ir.body
+  in
+  let subst_label label =
+    match StringMap.find_opt label label_values with
+    | Some mapped -> mapped
+    | None -> Diagnostic.fail "internal error: missing inline label"
+  in
+  let continuation = fresh_label (".L_inline_" ^ callee.Ir.name ^ "_cont") in
+  let lower = function
+    | Ir.LoadParam (reg, index) ->
+        [ Ir.Move (subst_reg reg, List.nth args index) ]
+    | Ir.Move (reg, operand) ->
+        [ Ir.Move (subst_reg reg, subst_operand reg_values operand) ]
+    | Ir.Unary (reg, op, operand) ->
+        [ Ir.Unary (subst_reg reg, op, subst_operand reg_values operand) ]
+    | Ir.Binary (reg, op, lhs, rhs) ->
+        [ Ir.Binary
+            ( subst_reg reg,
+              op,
+              subst_operand reg_values lhs,
+              subst_operand reg_values rhs ) ]
+    | Ir.ShiftLeft (reg, operand, amount) ->
+        [ Ir.ShiftLeft
+            (subst_reg reg, subst_operand reg_values operand, amount) ]
+    | Ir.LoadGlobal (reg, name) -> [ Ir.LoadGlobal (subst_reg reg, name) ]
+    | Ir.StoreGlobal (name, operand) ->
+        [ Ir.StoreGlobal (name, subst_operand reg_values operand) ]
+    | Ir.Label label -> [ Ir.Label (subst_label label) ]
+    | Ir.BranchZero (operand, label) ->
+        [ Ir.BranchZero
+            (subst_operand reg_values operand, subst_label label) ]
+    | Ir.Jump label -> [ Ir.Jump (subst_label label) ]
+    | Ir.Return operand ->
+        let result =
           match dest with
           | None -> []
-          | Some dest -> move_or_nop dest operand
+          | Some dest -> move_or_nop dest (subst_operand reg_values operand)
         in
-        List.rev_append acc ret
-    | (Ir.Call _ | Ir.Label _ | Ir.BranchZero _ | Ir.Jump _) :: _ ->
+        result @ [ Ir.Jump continuation ]
+    | Ir.Call _ ->
         Diagnostic.fail "internal error: unsupported inline instruction"
   in
-  lower IntMap.empty [] callee.Ir.body
+  List.concat_map lower callee.Ir.body @ [ Ir.Label continuation ]
 
 let inline_func candidates (func : Ir.func) =
   let next_reg = ref (max_reg_body func.Ir.body + 1) in
+  let used_labels = ref (labels_in_body func.Ir.body) in
+  let label_counter = ref 0 in
+  let rec fresh_label base =
+    let candidate = Printf.sprintf "%s_inlined_%d" base !label_counter in
+    incr label_counter;
+    if StringSet.mem candidate !used_labels then fresh_label base
+    else (
+      used_labels := StringSet.add candidate !used_labels;
+      candidate)
+  in
   let rec loop acc = function
     | [] -> List.rev acc
     | Ir.Call (dest, name, args) :: rest when name <> func.Ir.name -> (
         match StringMap.find_opt name candidates with
         | Some callee ->
-            let instrs = inline_call next_reg callee dest args in
+            let instrs = inline_call next_reg fresh_label callee dest args in
             loop (List.rev_append instrs acc) rest
         | None -> loop (Ir.Call (dest, name, args) :: acc) rest)
     | instr :: rest -> loop (instr :: acc) rest
@@ -1528,5 +1754,10 @@ let run ~enabled (program : Ir.program) =
       |> List.map optimize_func
       |> inline_fix 4
       |> remove_unreachable_funcs
+      |> List.map (fun func ->
+             if body_has_call func.Ir.body then func
+             else
+               { func with
+                 Ir.body = materialize_loop_bounds func.Ir.body })
     in
     { program with Ir.funcs = funcs }

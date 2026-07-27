@@ -616,7 +616,7 @@ int main() {
     [ "li a0, 40"; "ret" ];
   expect_opt_compile_contains
     "int f(int x){ if (x) return x * 8; return 0; } int main(){ return f(5); }"
-    [ "slli"; "ret" ];
+    [ "li a0, 40"; "ret" ];
   expect_opt_compile_lacks
     "int f(int x){ if (x) return x * 8; return 0; } int main(){ return f(5); }"
     [ "  mul " ];
@@ -642,6 +642,12 @@ int main() {
   expect_opt_compile_contains
     "int f(int n){ int i=0; int s=0; while(i<n){ s=s+i; i=i+1; } return s; } int main(){ return f(100); }"
     [ ".L_f_while_cond_0_rotated_body"; "blt" ];
+  expect_opt_compile_contains
+    "int main(){ int i=0; int s=0; while(i<1000){ s=s+i; i=i+1; } return s; }"
+    [ "li "; "blt" ];
+  expect_opt_compile_lacks
+    "int main(){ int i=0; int s=0; while(i<1000){ s=s+i; i=i+1; } return s; }"
+    [ "slti t1" ];
   expect_opt_run_result
     "int f(int n,int m){ int i=0; int s=0; while(i<n){ int j=0; while(j<m){ s=s+i*8+j; j=j+1; } i=i+1; } return s; } int main(){ return f(10,12); }"
     4980;
@@ -684,9 +690,9 @@ int main() {
   expect_opt_run_result
     "int g = 0; int main(){ int i = 0; while (i < 3) { g = g + 1; i = i + 1; } return g; }"
     3;
-  expect_opt_compile_count
+  expect_opt_compile_contains
     "int f(int x,int y){ int a = x + y; if (x) return a + (x + y); return a; } int main(){ return f(2,3); }"
-    "  add " 1;
+    [ "li a0, 10"; "ret" ];
   expect_opt_compile_contains
     "int add(int a,int b){ return a + b; } int main(){ return add(1, 2); }"
     [ "li a0, 3"; "ret" ];
@@ -725,7 +731,34 @@ int main() {
     27;
   expect_opt_compile_contains
     "int f(int x){ if (x < 10) return x + 5; return x - 3; } int main(){ return f(1); }"
-    [ "slti"; "ret" ];
+    [ "li a0, 6"; "ret" ];
+  expect_opt_run_result
+    "int g=1; int f(int x){ if (x < 10) return x + 5; return x - 3; } int main(){ return f(g) + f(g+20); }"
+    24;
+  expect_opt_compile_lacks
+    "int g=1; int f(int x){ if (x < 10) return x + 5; return x - 3; } int main(){ return f(g) + f(g+20); }"
+    [ "call __mytoyc_f"; "__mytoyc_f:" ];
+  expect_opt_run_result
+    "int sum_to(int n){ int i=0; int s=0; while(i<n){ s=s+i; i=i+1; } return s; } int main(){ return sum_to(10); }"
+    45;
+  expect_opt_compile_contains
+    "int sum_to(int n){ int i=0; int s=0; while(i<n){ s=s+i; i=i+1; } return s; } int main(){ return sum_to(10); }"
+    [ "call __mytoyc_sum_to"; "__mytoyc_sum_to:" ];
+  expect_opt_run_result
+    "int g=2; int h=0; int main(){ int i=0; int s=0; while(i<3){ h=h+1; s=s+g; i=i+1; } return s+h; }"
+    9;
+  expect_opt_run_result
+    "int n=0; int h=7; int main(){ int i=0; while(i<n){ h=h+1; i=i+1; } return h; }"
+    7;
+  expect_opt_run_result
+    "int n=3; int h=7; int main(){ int i=0; while(i<n){ h=h+1; i=i+1; } return h; }"
+    10;
+  expect_opt_run_result
+    "int h=0; int main(){ int i=0; while(i<10){ h=h+1; if(i==2) break; i=i+1; } return h; }"
+    3;
+  expect_opt_compile_count
+    "int g=2; int h=0; int main(){ int i=0; int s=0; while(i<3){ h=h+1; s=s+g; i=i+1; } return s+h; }"
+    "la t0, __mytoyc_g" 1;
   expect_compile_error "int main(){ return a; }" "undefined variable: a";
   expect_compile_error "int main(){ int a = 0; int a = 1; return a; }"
     "duplicate variable: a";
