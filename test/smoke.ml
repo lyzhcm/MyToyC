@@ -675,6 +675,51 @@ int main() {
   expect_opt_run_result
     "int g=1; int main(){ int i=0; if(g) i=1; else i=0; int s=0; while(i<16){ s=s+i; i=i+1; } return s; }"
     120;
+  List.iter
+    (fun (n, expected) ->
+      expect_opt_run_result
+        (Printf.sprintf
+           "int f(int n){ int i=0; int s=0; while(i<n){ s=s+i; i=i+1; } return s; } int main(){ return f(%d); }"
+           n)
+        expected)
+    [ (0, 0); (1, 0); (2, 1); (3, 3); (4, 6); (5, 10); (6, 15);
+      (7, 21); (8, 28); (9, 36); (15, 105); (16, 120); (17, 136) ];
+  expect_opt_compile_contains
+    "int f(int n){ int i=0; int s=0; while(i<n){ s=s+i; i=i+1; } return s; } int main(){ return f(17); }"
+    [ "_grouped_"; "_scalar_tail_" ];
+  expect_opt_run_result
+    "int f(int n){ int i=0; int s=0; while(i<n){ s=s+i; i=i+2; } return s; } int main(){ return f(15); }"
+    56;
+  expect_opt_run_result
+    "int f(int n){ int i=n; int s=0; while(i>0){ s=s+i; i=i-1; } return s; } int main(){ return f(7); }"
+    28;
+  expect_opt_run_result
+    "int f(int n){ int i=0; int s=0; while(i<=n){ s=s+i; i=i+1; } return s; } int main(){ return f(6); }"
+    21;
+  expect_opt_run_result
+    "int f(int n){ int i=0; int s=0; while(n>i){ s=s+i; i=i+1; } return s; } int main(){ return f(10); }"
+    45;
+  expect_opt_run_result
+    "int f(int n){ int i=n; int s=0; while(i>=0){ s=s+i; i=i-1; } return s; } int main(){ return f(7); }"
+    28;
+  expect_opt_run_result
+    "int f(int n){ int i=n; int s=0; while(i>0){ s=s+i; i=i-2; } return s; } int main(){ return f(15); }"
+    64;
+  expect_opt_run_result
+    "int f(int n){ int i=0; int x=1; while(i<n){ x=x*3+i; i=i+1; } return x; } int main(){ return f(5); }"
+    301;
+  expect_opt_run_result
+    "int f(int n){ int i=0; int s=0; while(i<n){ s=s+1; n=n-1; i=i+1; } return s; } int main(){ return f(10); }"
+    5;
+  expect_opt_run_result
+    "int up(int n){ int i=0; int s=0; while(i<n){ s=s+i; i=i+1; } return s; } int down(int n){ int i=n; int s=0; while(i>0){ s=s+i; i=i-1; } return s; } int main(){ return up(9)+down(8); }"
+    72;
+  expect_opt_run_result
+    "int f(int start,int bound){ int i=start; int s=0; while(i<bound){ s=s+1; i=i+1; } return s; } int main(){ return f(-2147483648,-2147483646); }"
+    2;
+  expect_opt_run_result
+    "int f(int start,int bound){ int i=start; int s=0; while(i>bound){ s=s+1; i=i-1; } return s; } int main(){ return f(2147483647,2147483645); }"
+    2;
   expect_opt_run_result
     "int f(int n,int m){ int i=0; int s=0; while(i<n){ int j=0; while(j<m){ s=s+i*8+j; j=j+1; } i=i+1; } return s; } int main(){ return f(10,12); }"
     4980;
