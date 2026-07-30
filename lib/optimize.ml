@@ -1503,7 +1503,7 @@ type linear_reduction = {
   updates : int IntMap.t;
 }
 
-let analyze_linear_reduction iv iteration_body =
+let split_linear_reduction iteration_body =
   let add_step current = function
     | Ir.Binary (dest, Ast.Add, Ir.Reg lhs, operand) when lhs = current ->
         Some (dest, operand)
@@ -1539,18 +1539,22 @@ let analyze_linear_reduction iv iteration_body =
         |> Option.map (fun (operands, rest) -> (rhs, operands, rest))
     | _ -> None
   in
-  match reduction_chain with
+  reduction_chain
+
+let collect_linear_updates instrs =
+  List.fold_left
+    (fun updates instr ->
+      match (updates, linear_update instr) with
+      | Some updates, Some (reg, step) when not (IntMap.mem reg updates) ->
+          Some (IntMap.add reg step updates)
+      | _ -> None)
+    (Some IntMap.empty) instrs
+
+let analyze_linear_reduction iv iteration_body =
+  match split_linear_reduction iteration_body with
   | None -> None
   | Some (accumulator, operands, update_instrs) ->
-      let updates =
-        List.fold_left
-          (fun updates instr ->
-            match (updates, linear_update instr) with
-            | Some updates, Some (reg, step) when not (IntMap.mem reg updates) ->
-                Some (IntMap.add reg step updates)
-            | _ -> None)
-          (Some IntMap.empty) update_instrs
-      in
+      let updates = collect_linear_updates update_instrs in
       (match updates with
       | None -> None
       | Some updates
@@ -1564,6 +1568,47 @@ let analyze_linear_reduction iv iteration_body =
                   operands ->
           None
       | Some updates -> Some { accumulator; operands; updates })
+
+let analyze_linear_reductions iv iteration_body =
+  let rec collect seen reductions instrs =
+    match instrs with
+    | instr :: _ when Option.is_some (linear_update instr) ->
+        finish reductions instrs
+    | _ -> (
+        match split_linear_reduction instrs with
+        | Some (accumulator, operands, rest)
+          when operands <> [] && not (IntSet.mem accumulator seen) ->
+            collect (IntSet.add accumulator seen)
+              ((accumulator, operands) :: reductions) rest
+        | _ -> finish reductions instrs)
+  and finish reductions instrs =
+    match collect_linear_updates instrs with
+    | None -> None
+    | Some updates when not (IntMap.mem iv updates) -> None
+    | Some updates ->
+        let accumulators =
+          List.fold_left
+            (fun set (accumulator, _) -> IntSet.add accumulator set)
+            IntSet.empty reductions
+        in
+        let valid_reduction (accumulator, operands) =
+          not (IntMap.mem accumulator updates)
+          && List.for_all
+               (function
+                 | Ir.Imm _ -> true
+                 | Ir.Reg reg -> not (IntSet.mem reg accumulators))
+               operands
+        in
+        if reductions <> [] && List.for_all valid_reduction reductions then
+          Some
+            ( List.rev_map
+                (fun (accumulator, operands) ->
+                  { accumulator; operands; updates })
+                reductions,
+              updates )
+        else None
+  in
+  collect IntSet.empty [] iteration_body
 
 let summarize_unrolled_body ?(use_shift = true) fresh_reg factor iv
     iteration_body =
@@ -1764,7 +1809,7 @@ let unroll_static_loops body =
   in
   rebuild 0 []
 
-let close_dynamic_linear_loops body =
+let close_linear_loops body =
   let cfg = Cfg.of_instrs body in
   let count = Array.length cfg.Cfg.instrs in
   let doms = dominators cfg in
@@ -1799,9 +1844,9 @@ let close_dynamic_linear_loops body =
   in
   let normalize_comparison iv op lhs rhs =
     match (lhs, rhs) with
-    | Ir.Reg lhs, Ir.Reg bound when lhs = iv && bound <> iv ->
+    | Ir.Reg lhs, bound when lhs = iv && bound <> Ir.Reg iv ->
         Some (op, bound)
-    | Ir.Reg bound, Ir.Reg rhs when rhs = iv && bound <> iv ->
+    | bound, Ir.Reg rhs when rhs = iv && bound <> Ir.Reg iv ->
         flip_comparison op |> Option.map (fun op -> (op, bound))
     | _ -> None
   in
@@ -1880,23 +1925,13 @@ let close_dynamic_linear_loops body =
         (Ir.Move (sum, Ir.Reg first) :: additions @ add_immediate, Ir.Reg sum)
   in
   let analyze_linear_loop iv iteration_body =
-    match analyze_linear_reduction iv iteration_body with
-    | Some { accumulator; operands; updates } ->
-        Some (Some accumulator, operands, updates)
+    match analyze_linear_reductions iv iteration_body with
+    | Some (reductions, updates) -> Some (reductions, updates)
     | None ->
-        let updates =
-          List.fold_left
-            (fun updates instr ->
-              match (updates, linear_update instr) with
-              | Some updates, Some (reg, step)
-                when not (IntMap.mem reg updates) ->
-                  Some (IntMap.add reg step updates)
-              | _ -> None)
-            (Some IntMap.empty) iteration_body
-        in
+        let updates = collect_linear_updates iteration_body in
         (match updates with
         | Some updates when IntMap.mem iv updates ->
-            Some (None, [], updates)
+            Some ([], updates)
         | _ -> None)
   in
   let candidate header latch =
@@ -1935,19 +1970,29 @@ let close_dynamic_linear_loops body =
                   analyze_linear_loop iv iteration_body )
               with
               | ( Some (inverse_op, bound),
-                  Some (accumulator, operands, updates) )
-                when single_definition def_counts bound -> (
+                  Some (reductions, updates) )
+                when
+                  (match bound with
+                  | Ir.Imm _ -> true
+                  | Ir.Reg bound -> single_definition def_counts bound) -> (
                   match loop_direction step inverse_op with
                   | None -> None
                   | Some ascending ->
+                      let bound_code, bound =
+                        match bound with
+                        | Ir.Reg _ -> ([], bound)
+                        | Ir.Imm value ->
+                            let bound_reg = fresh_reg () in
+                            ([ Ir.Move (bound_reg, Ir.Imm value) ], Ir.Reg bound_reg)
+                      in
                       let inclusive =
                         inverse_op = Ast.Gt || inverse_op = Ast.Lt
                       in
                       let stride = abs step in
                       let distance = fresh_reg () in
                       let lhs, rhs =
-                        if ascending then (Ir.Reg bound, Ir.Reg iv)
-                        else (Ir.Reg iv, Ir.Reg bound)
+                        if ascending then (bound, Ir.Reg iv)
+                        else (Ir.Reg iv, bound)
                       in
                       let distance_code =
                         [ Ir.Binary (distance, Ast.Sub, lhs, rhs) ]
@@ -2024,7 +2069,7 @@ let close_dynamic_linear_loops body =
                           [ Ir.Binary
                               ( range_safe,
                                 range_op,
-                                Ir.Reg bound,
+                                bound,
                                 Ir.Imm range_threshold );
                             Ir.BranchZero
                               (Ir.Reg range_safe, fallback_label) ]
@@ -2037,7 +2082,7 @@ let close_dynamic_linear_loops body =
                         else (Ir.Reg distance, Ast.Gt)
                       in
                       let safety_code =
-                        distance_code @ range_guard @ trip_code
+                        bound_code @ distance_code @ range_guard @ trip_code
                         @ [ Ir.Binary
                               ( safe,
                                 trip_safe_op,
@@ -2047,9 +2092,9 @@ let close_dynamic_linear_loops body =
                               (Ir.Reg safe, fallback_label) ]
                       in
                       let reduction_code =
-                        match accumulator with
-                        | None -> []
-                        | Some accumulator ->
+                        reductions
+                        |> List.concat_map
+                             (fun { accumulator; operands; _ } ->
                             let base_code, base = operand_sum operands in
                             let base_scale, base_contribution =
                               match base with
@@ -2126,7 +2171,7 @@ let close_dynamic_linear_loops body =
                             base_code @ base_scale
                             @ add_contribution base_contribution
                             @ triangular_code
-                            @ add_contribution slope_contribution
+                            @ add_contribution slope_contribution)
                       in
                       let update_code =
                         updates |> IntMap.bindings
@@ -2755,8 +2800,8 @@ let run ~enabled (program : Ir.program) =
       |> List.map (fun func ->
              let body =
                func.Ir.body
+               |> close_linear_loops
                |> unroll_static_loops
-               |> close_dynamic_linear_loops
                |> unroll_dynamic_loops
              in
              let body =

@@ -644,22 +644,40 @@ int main() {
     [ ".L_f_while_cond_0_rotated_body"; "blt" ];
   expect_opt_compile_contains
     "int main(){ int i=0; int s=0; while(i<1000){ s=s+i; i=i+1; } return s; }"
-    [ "li "; "blt" ];
-  expect_opt_compile_lacks
-    "int main(){ int i=0; int s=0; while(i<1000){ s=s+i; i=i+1; } return s; }"
-    [ "slti t1" ];
+    [ "li "; "blt"; "_closed_form.L_main_" ];
   expect_opt_run_result
     "int main(){ int i=0; int s=0; while(i<16){ s=s+i; i=i+1; } return s; }"
     120;
-  expect_opt_compile_count
+  expect_opt_compile_contains
     "int main(){ int i=0; int s=0; while(i<16){ s=s+i; i=i+1; } return s; }"
-    "addi " 2;
+    [ "_closed_form.L_main_" ];
   expect_opt_run_result
     "int main(){ int i=0; int s=0; while(i<15){ s=s+i; i=i+1; } return s; }"
     105;
-  expect_opt_compile_count
+  expect_opt_compile_contains
     "int main(){ int i=0; int s=0; while(i<15){ s=s+i; i=i+1; } return s; }"
-    "addi " 1;
+    [ "_closed_form.L_main_" ];
+  expect_opt_run_result
+    "int main(){ int i=0; int s=0; while(i<1000000){ s=s+i; i=i+1; } return s; }"
+    1783293664;
+  expect_opt_compile_contains
+    "int main(){ int i=0; int s=0; while(i<1000000){ s=s+i; i=i+1; } return s; }"
+    [ "_closed_form.L_main_"; "_fallback_" ];
+  expect_opt_run_result
+    "int main(){ int i=1000000; int s=0; while(i>0){ s=s+i; i=i-3; } return s; }"
+    (-836557877);
+  expect_opt_run_result
+    "int main(){ int i=0; while(i<1000000){ i=i+5; } return i; }"
+    1000000;
+  expect_opt_run_result
+    "int main(){ int i=0; int s=0; int c=7; while(i<1000000){ s=s+i; c=c+3; i=i+1; } return s+c; }"
+    1786293671;
+  expect_opt_compile_contains
+    "int main(){ int i=0; int s=0; int c=7; while(i<1000000){ s=s+i; c=c+3; i=i+1; } return s+c; }"
+    [ "_closed_form.L_main_" ];
+  expect_opt_run_result
+    "int main(){ int i=0; int a=0; int b=1; while(i<1000000){ a=a+i; b=b+i+2; i=i+1; } return a+b; }"
+    (-726379967);
   expect_opt_run_result
     "int main(){ int i=16; int s=0; while(i>0){ s=s+i; i=i-1; } return s; }"
     136;
