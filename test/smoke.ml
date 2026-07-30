@@ -684,12 +684,82 @@ int main() {
         expected)
     [ (0, 0); (1, 0); (2, 1); (3, 3); (4, 6); (5, 10); (6, 15);
       (7, 21); (8, 28); (9, 36); (15, 105); (16, 120); (17, 136) ];
+  List.iter
+    (fun step ->
+      List.iter
+        (fun n ->
+          let rec expected i sum =
+            if i < n then expected (i + step) (sum + i) else sum
+          in
+          expect_opt_run_result
+            (Printf.sprintf
+               "int f(int n){ int i=0; int s=0; while(i<n){ s=s+i; i=i+%d; } return s; } int main(){ return f(%d); }"
+               step n)
+            (expected 0 0))
+        (List.init 18 Fun.id))
+    [ 1; 2; 3; 5 ];
+  List.iter
+    (fun step ->
+      List.iter
+        (fun n ->
+          let rec expected i sum =
+            if i > 0 then expected (i - step) (sum + i) else sum
+          in
+          expect_opt_run_result
+            (Printf.sprintf
+               "int f(int n){ int i=n; int s=0; while(i>0){ s=s+i; i=i-%d; } return s; } int main(){ return f(%d); }"
+               step n)
+            (expected n 0))
+        (List.init 18 Fun.id))
+    [ 1; 2; 3; 5 ];
   expect_opt_compile_contains
+    "int f(int n){ int i=0; int s=0; while(i<n){ s=s+i; i=i+1; } return s; } int main(){ return f(17); }"
+    [ "_closed_form"; "_fallback_" ];
+  expect_opt_compile_lacks
     "int f(int n){ int i=0; int s=0; while(i<n){ s=s+i; i=i+1; } return s; } int main(){ return f(17); }"
     [ "_grouped_"; "_scalar_tail_" ];
   expect_opt_run_result
+    "int f(int n){ int i=0; int s=0; while(i<n){ s=s+i; i=i+1; } return s; } int main(){ return f(1000000); }"
+    1783293664;
+  expect_opt_run_result
+    "int f(int n){ int i=0; int s=0; while(i<n){ s=s+3; i=i+1; } return s; } int main(){ return f(1000000); }"
+    3000000;
+  expect_opt_compile_contains
+    "int f(int n){ int i=0; while(i<n){ i=i+1; } return i; } int main(){ return f(1000000); }"
+    [ "_closed_form.L_f_" ];
+  expect_opt_run_result
+    "int f(int n){ int i=0; while(i<n){ i=i+1; } return i; } int main(){ return f(1000000); }"
+    1000000;
+  expect_opt_run_result
+    "int f(int n){ int i=0; int x=7; while(i<n){ x=x+3; i=i+1; } return x+i; } int main(){ return f(1000000); }"
+    4000007;
+  expect_opt_run_result
+    "int f(int n){ int i=0; int x=3; int s=0; while(i<n){ s=s+x; x=x+1; i=i+1; } return s+x; } int main(){ return f(5); }"
+    33;
+  expect_opt_run_result
+    "int f(int n){ int i=0; int s=0; while(i<n){ s=s+i+2; i=i+1; } return s; } int main(){ return f(5); }"
+    20;
+  expect_opt_run_result
+    "int f(int n){ int i=0; int s=0; while(i<n){ s=s+i+i; i=i+1; } return s; } int main(){ return f(5); }"
+    20;
+  expect_opt_compile_contains
+    "int side(int x){ if(x<=0) return 0; return 1+side(x-1); } int f(int n){ int x=side(2); int i=0; int s=0; while(i<n){ s=s+i; i=i+1; } return s+x; } int main(){ return f(10); }"
+    [ "call __mytoyc_side"; "_closed_form.L_f_" ];
+  expect_opt_run_result
+    "int side(int x){ if(x<=0) return 0; return 1+side(x-1); } int f(int n){ int x=side(2); int i=0; int s=0; while(i<n){ s=s+i; i=i+1; } return s+x; } int main(){ return f(10); }"
+    47;
+  expect_opt_run_result
+    "int side(int x){ if(x<=0) return 0; return 1+side(x-1); } int f(int n){ int i=0; int s=0; while(i<n){ s=s+side(i); i=i+1; } return s; } int main(){ return f(4); }"
+    6;
+  expect_opt_run_result
     "int f(int n){ int i=0; int s=0; while(i<n){ s=s+i; i=i+2; } return s; } int main(){ return f(15); }"
     56;
+  expect_opt_compile_contains
+    "int f(int n){ int i=0; int s=0; while(i<n){ s=s+i; i=i+2; } return s; } int main(){ return f(1000000); }"
+    [ "_closed_form.L_f_" ];
+  expect_opt_run_result
+    "int f(int n){ int i=0; int s=0; while(i<n){ s=s+i; i=i+2; } return s; } int main(){ return f(1000000); }"
+    891396832;
   expect_opt_run_result
     "int f(int n){ int i=n; int s=0; while(i>0){ s=s+i; i=i-1; } return s; } int main(){ return f(7); }"
     28;
@@ -697,11 +767,17 @@ int main() {
     "int f(int n){ int i=0; int s=0; while(i<=n){ s=s+i; i=i+1; } return s; } int main(){ return f(6); }"
     21;
   expect_opt_run_result
+    "int f(int n){ int i=0; int s=0; while(i<=n){ s=s+i; i=i+2; } return s; } int main(){ return f(6); }"
+    12;
+  expect_opt_run_result
     "int f(int n){ int i=0; int s=0; while(n>i){ s=s+i; i=i+1; } return s; } int main(){ return f(10); }"
     45;
   expect_opt_run_result
     "int f(int n){ int i=n; int s=0; while(i>=0){ s=s+i; i=i-1; } return s; } int main(){ return f(7); }"
     28;
+  expect_opt_run_result
+    "int f(int n){ int i=n; int s=0; while(i>=0){ s=s+i; i=i-2; } return s; } int main(){ return f(6); }"
+    12;
   expect_opt_run_result
     "int f(int n){ int i=n; int s=0; while(i>0){ s=s+i; i=i-2; } return s; } int main(){ return f(15); }"
     64;
@@ -735,18 +811,18 @@ int main() {
   expect_opt_compile_contains
     "int f(int n){ int i = 0; int s = 0; while (i < n) { s = s + i * 3; i = i + 1; } return s; } int main(){ return f(100); }"
     [ "addi "; "  add " ];
-  expect_opt_compile_lacks
+  expect_opt_compile_contains
     "int f(int n){ int i = 0; int s = 0; while (i < n) { s = s + i * 3; i = i + 1; } return s; } int main(){ return f(100); }"
-    [ "  mul " ];
+    [ "_closed_form.L_f_" ];
   expect_opt_run_result
     "int f(int n){ int i=0; int s=0; while(i<n){ s = s + i * 3 + i * 5; i = i + 1; } return s; } int main(){ return f(5); }"
     80;
-  expect_opt_compile_lacks
+  expect_opt_compile_contains
     "int f(int n){ int i=0; int s=0; while(i<n){ s = s + i * 3 + i * 3; i = i + 1; } return s; } int main(){ return f(5); }"
-    [ "  mul " ];
-  expect_opt_compile_lacks
+    [ "_closed_form.L_f_" ];
+  expect_opt_compile_contains
     "int f(int n){ int i=0; int s=0; while(i<n){ s = s + i * 8; i = i + 1; } return s; } int main(){ return f(5); }"
-    [ "slli" ];
+    [ "_closed_form.L_f_" ];
   expect_opt_compile_lacks
     "int f(int x){ if (x) return x * 10; return 0; } int main(){ return f(5); }"
     [ "  mul " ];

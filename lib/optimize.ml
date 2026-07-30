@@ -1497,8 +1497,13 @@ let linear_update = function
       Some (dest, -step)
   | _ -> None
 
-let summarize_unrolled_body ?(use_shift = true) fresh_reg factor iv
-    iteration_body =
+type linear_reduction = {
+  accumulator : int;
+  operands : Ir.operand list;
+  updates : int IntMap.t;
+}
+
+let analyze_linear_reduction iv iteration_body =
   let add_step current = function
     | Ir.Binary (dest, Ast.Add, Ir.Reg lhs, operand) when lhs = current ->
         Some (dest, operand)
@@ -1558,81 +1563,79 @@ let summarize_unrolled_body ?(use_shift = true) fresh_reg factor iv
                     | Ir.Imm _ -> false)
                   operands ->
           None
-      | Some updates ->
-          let shift = log2 factor in
-          let triangular = factor * (factor - 1) / 2 in
-          let offset =
-            List.fold_left
-              (fun offset -> function
-                | Ir.Imm value -> offset + (factor * value)
-                | Ir.Reg reg ->
-                    let step =
-                      IntMap.find_opt reg updates |> Option.value ~default:0
-                    in
-                    offset + (triangular * step))
-              0 operands
-            |> i32
-          in
-          let contributions =
-            operands
-            |> List.filter_map (function
-                 | Ir.Imm _ -> None
-                 | Ir.Reg reg ->
-                     let step =
-                       IntMap.find_opt reg updates |> Option.value ~default:0
-                     in
-                     let shift_operand =
-                       use_shift || (step >= -1 && step <= 1)
-                     in
-                     let scale_instrs, scaled =
-                       if shift_operand then
-                         let scaled = fresh_reg () in
-                         ([ Ir.ShiftLeft (scaled, Ir.Reg reg, shift) ], scaled)
+      | Some updates -> Some { accumulator; operands; updates })
+
+let summarize_unrolled_body ?(use_shift = true) fresh_reg factor iv
+    iteration_body =
+  match analyze_linear_reduction iv iteration_body with
+  | None -> None
+  | Some { accumulator; operands; updates } ->
+      let shift = log2 factor in
+      let triangular = factor * (factor - 1) / 2 in
+      let offset =
+        List.fold_left
+          (fun offset -> function
+            | Ir.Imm value -> offset + (factor * value)
+            | Ir.Reg reg ->
+                let step =
+                  IntMap.find_opt reg updates |> Option.value ~default:0
+                in
+                offset + (triangular * step))
+          0 operands
+        |> i32
+      in
+      let contributions =
+        operands
+        |> List.filter_map (function
+             | Ir.Imm _ -> None
+             | Ir.Reg reg ->
+                 let step =
+                   IntMap.find_opt reg updates |> Option.value ~default:0
+                 in
+                 let shift_operand =
+                   use_shift || (step >= -1 && step <= 1)
+                 in
+                 let scale_instrs, scaled =
+                   if shift_operand then
+                     let scaled = fresh_reg () in
+                     ([ Ir.ShiftLeft (scaled, Ir.Reg reg, shift) ], scaled)
+                   else
+                     let rec double current remaining instrs =
+                       if remaining = 0 then (List.rev instrs, current)
                        else
-                         let rec double current remaining instrs =
-                           if remaining = 0 then (List.rev instrs, current)
-                           else
-                             let doubled = fresh_reg () in
-                             double doubled (remaining - 1)
-                               (Ir.Binary
-                                  ( doubled,
-                                    Ast.Add,
-                                    Ir.Reg current,
-                                    Ir.Reg current )
-                               :: instrs)
-                         in
-                         double reg shift []
+                         let doubled = fresh_reg () in
+                         double doubled (remaining - 1)
+                           (Ir.Binary
+                              ( doubled,
+                                Ast.Add,
+                                Ir.Reg current,
+                                Ir.Reg current )
+                           :: instrs)
                      in
-                     Some
-                       (scale_instrs
-                       @ [ Ir.Binary
-                             ( accumulator,
-                               Ast.Add,
-                               Ir.Reg accumulator,
-                               Ir.Reg scaled ) ]))
-            |> List.concat
-          in
-          let add_offset =
-            if offset = 0 then []
-            else
-              [ Ir.Binary
-                  (accumulator, Ast.Add, Ir.Reg accumulator, Ir.Imm offset) ]
-          in
-          let aggregated_updates =
-            List.filter_map
-              (fun instr ->
-                match linear_update instr with
-                | Some (reg, step) ->
-                    Some
-                      (Ir.Binary
-                         ( reg,
+                     double reg shift []
+                 in
+                 Some
+                   (scale_instrs
+                   @ [ Ir.Binary
+                         ( accumulator,
                            Ast.Add,
-                           Ir.Reg reg,
-                           Ir.Imm (i32 (step * factor)) ))
-                | None -> None)
-              update_instrs
-          in
-          Some (contributions @ add_offset @ aggregated_updates))
+                           Ir.Reg accumulator,
+                           Ir.Reg scaled ) ]))
+        |> List.concat
+      in
+      let add_offset =
+        if offset = 0 then []
+        else
+          [ Ir.Binary
+              (accumulator, Ast.Add, Ir.Reg accumulator, Ir.Imm offset) ]
+      in
+      let aggregated_updates =
+        updates |> IntMap.bindings
+        |> List.map (fun (reg, step) ->
+               Ir.Binary
+                 (reg, Ast.Add, Ir.Reg reg, Ir.Imm (i32 (step * factor))))
+      in
+      Some (contributions @ add_offset @ aggregated_updates)
 
 let unroll_static_loops body =
   let cfg = Cfg.of_instrs body in
@@ -1734,6 +1737,440 @@ let unroll_static_loops body =
                     | None -> None)
                 | None -> None)
             | _ -> None)
+      | _ -> None
+  in
+  let replacements =
+    List.init count (fun index ->
+        cfg.Cfg.succs.(index)
+        |> List.filter_map (fun header ->
+               if dominates doms header index then
+                 match candidate header index with
+                 | Some replacement -> Some (header, replacement)
+                 | None -> None
+               else None))
+    |> List.concat
+    |> List.fold_left
+         (fun replacements (header, replacement) ->
+           IntMap.add header replacement replacements)
+         IntMap.empty
+  in
+  let rec rebuild index acc =
+    if index >= count then List.rev acc
+    else
+      match IntMap.find_opt index replacements with
+      | Some (latch, replacement) ->
+          rebuild (latch + 1) (List.rev_append replacement acc)
+      | None -> rebuild (index + 1) (cfg.Cfg.instrs.(index) :: acc)
+  in
+  rebuild 0 []
+
+let close_dynamic_linear_loops body =
+  let cfg = Cfg.of_instrs body in
+  let count = Array.length cfg.Cfg.instrs in
+  let doms = dominators cfg in
+  let def_counts = definition_counts body in
+  let next_reg = ref (max_reg_body body + 1) in
+  let fresh_reg () =
+    let reg = !next_reg in
+    incr next_reg;
+    reg
+  in
+  let used_labels = ref (labels_in_body body) in
+  let label_counter = ref 0 in
+  let rec fresh_label base suffix =
+    let candidate =
+      Printf.sprintf "%s%s_%d" base suffix !label_counter
+    in
+    incr label_counter;
+    if StringSet.mem candidate !used_labels then fresh_label base suffix
+    else (
+      used_labels := StringSet.add candidate !used_labels;
+      candidate)
+  in
+  let flip_comparison = function
+    | Ast.Lt -> Some Ast.Gt
+    | Ast.Gt -> Some Ast.Lt
+    | Ast.Le -> Some Ast.Ge
+    | Ast.Ge -> Some Ast.Le
+    | Ast.Eq -> Some Ast.Eq
+    | Ast.Ne -> Some Ast.Ne
+    | Ast.Add | Ast.Sub | Ast.Mul | Ast.Div | Ast.Mod | Ast.LAnd | Ast.LOr ->
+        None
+  in
+  let normalize_comparison iv op lhs rhs =
+    match (lhs, rhs) with
+    | Ir.Reg lhs, Ir.Reg bound when lhs = iv && bound <> iv ->
+        Some (op, bound)
+    | Ir.Reg bound, Ir.Reg rhs when rhs = iv && bound <> iv ->
+        flip_comparison op |> Option.map (fun op -> (op, bound))
+    | _ -> None
+  in
+  let loop_direction step inverse_op =
+    if step > 0 && (inverse_op = Ast.Ge || inverse_op = Ast.Gt) then
+      Some true
+    else if step < 0 && (inverse_op = Ast.Le || inverse_op = Ast.Lt) then
+      Some false
+    else None
+  in
+  let scale_by_constant operand constant =
+    let constant = i32 constant in
+    if constant = 0 then ([], Ir.Imm 0)
+    else if constant = 1 then ([], operand)
+    else if constant = -1 then
+      let dest = fresh_reg () in
+      ([ Ir.Unary (dest, Ast.Neg, operand) ], Ir.Reg dest)
+    else
+      let magnitude =
+        if constant = Int32.to_int Int32.min_int then None
+        else Some (abs constant)
+      in
+      match magnitude with
+      | Some magnitude when is_power_of_two magnitude ->
+          let rec double current remaining instrs =
+            if remaining = 0 then (List.rev instrs, Ir.Reg current)
+            else
+              let doubled = fresh_reg () in
+              double doubled (remaining - 1)
+                (Ir.Binary
+                   (doubled, Ast.Add, Ir.Reg current, Ir.Reg current)
+                :: instrs)
+          in
+          let source, prefix =
+            match operand with
+            | Ir.Reg reg -> (reg, [])
+            | Ir.Imm value ->
+                let reg = fresh_reg () in
+                (reg, [ Ir.Move (reg, Ir.Imm value) ])
+          in
+          let doubled, scaled = double source (log2 magnitude) [] in
+          if constant > 0 then (prefix @ doubled, scaled)
+          else
+            let negated = fresh_reg () in
+            ( prefix @ doubled @ [ Ir.Unary (negated, Ast.Neg, scaled) ],
+              Ir.Reg negated )
+      | _ ->
+          let dest = fresh_reg () in
+          ( [ Ir.Binary (dest, Ast.Mul, operand, Ir.Imm constant) ],
+            Ir.Reg dest )
+  in
+  let operand_sum operands =
+    let immediate, regs =
+      List.fold_left
+        (fun (immediate, regs) -> function
+          | Ir.Imm value -> (immediate + value, regs)
+          | Ir.Reg reg -> (immediate, reg :: regs))
+        (0, []) operands
+    in
+    let immediate = i32 immediate in
+    match List.rev regs with
+    | [] -> ([], Ir.Imm immediate)
+    | [ reg ] when immediate = 0 -> ([], Ir.Reg reg)
+    | first :: rest ->
+        let sum = fresh_reg () in
+        let additions =
+          List.map
+            (fun reg ->
+              Ir.Binary (sum, Ast.Add, Ir.Reg sum, Ir.Reg reg))
+            rest
+        in
+        let add_immediate =
+          if immediate = 0 then []
+          else [ Ir.Binary (sum, Ast.Add, Ir.Reg sum, Ir.Imm immediate) ]
+        in
+        (Ir.Move (sum, Ir.Reg first) :: additions @ add_immediate, Ir.Reg sum)
+  in
+  let analyze_linear_loop iv iteration_body =
+    match analyze_linear_reduction iv iteration_body with
+    | Some { accumulator; operands; updates } ->
+        Some (Some accumulator, operands, updates)
+    | None ->
+        let updates =
+          List.fold_left
+            (fun updates instr ->
+              match (updates, linear_update instr) with
+              | Some updates, Some (reg, step)
+                when not (IntMap.mem reg updates) ->
+                  Some (IntMap.add reg step updates)
+              | _ -> None)
+            (Some IntMap.empty) iteration_body
+        in
+        (match updates with
+        | Some updates when IntMap.mem iv updates ->
+            Some (None, [], updates)
+        | _ -> None)
+  in
+  let candidate header latch =
+    if latch - header < 3 then None
+    else
+      let body_size = latch - header - 2 in
+      let iteration_body =
+        Array.sub cfg.Cfg.instrs (header + 1) body_size |> Array.to_list
+      in
+      match
+        ( cfg.Cfg.instrs.(header),
+          List.rev iteration_body,
+          cfg.Cfg.instrs.(latch - 1),
+          cfg.Cfg.instrs.(latch) )
+      with
+      | ( Ir.Label header_label,
+          update :: _,
+          Ir.Binary (condition, comparison, lhs, rhs),
+          Ir.BranchZero (Ir.Reg branch_condition, target) )
+        when condition = branch_condition && target = header_label -> (
+          match linear_update update with
+          | Some (iv, step)
+            when step <> 0
+                 && step <> Int32.to_int Int32.min_int
+                 && Option.value (IntMap.find_opt iv def_counts) ~default:0 = 2
+                 &&
+                 List.fold_left
+                   (fun definitions instr ->
+                     match instr_def instr with
+                     | Some dest when dest = iv -> definitions + 1
+                     | _ -> definitions)
+                   0 iteration_body
+                 = 1 -> (
+              match
+                ( normalize_comparison iv comparison lhs rhs,
+                  analyze_linear_loop iv iteration_body )
+              with
+              | ( Some (inverse_op, bound),
+                  Some (accumulator, operands, updates) )
+                when single_definition def_counts bound -> (
+                  match loop_direction step inverse_op with
+                  | None -> None
+                  | Some ascending ->
+                      let inclusive =
+                        inverse_op = Ast.Gt || inverse_op = Ast.Lt
+                      in
+                      let stride = abs step in
+                      let distance = fresh_reg () in
+                      let lhs, rhs =
+                        if ascending then (Ir.Reg bound, Ir.Reg iv)
+                        else (Ir.Reg iv, Ir.Reg bound)
+                      in
+                      let distance_code =
+                        [ Ir.Binary (distance, Ast.Sub, lhs, rhs) ]
+                      in
+                      let trip, trip_code =
+                        if stride = 1 && not inclusive then
+                          (distance, [])
+                        else if stride = 1 then
+                          let trip = fresh_reg () in
+                          ( trip,
+                            [ Ir.Binary
+                                (trip, Ast.Add, Ir.Reg distance, Ir.Imm 1) ] )
+                        else if inclusive then
+                          let quotient = fresh_reg () in
+                          let trip = fresh_reg () in
+                          ( trip,
+                            [ Ir.Binary
+                                ( quotient,
+                                  Ast.Div,
+                                  Ir.Reg distance,
+                                  Ir.Imm stride );
+                              Ir.Binary
+                                (trip, Ast.Add, Ir.Reg quotient, Ir.Imm 1) ] )
+                        else
+                          let quotient = fresh_reg () in
+                          let remainder = fresh_reg () in
+                          let has_remainder = fresh_reg () in
+                          let trip = fresh_reg () in
+                          ( trip,
+                            [ Ir.Binary
+                                ( quotient,
+                                  Ast.Div,
+                                  Ir.Reg distance,
+                                  Ir.Imm stride );
+                              Ir.Binary
+                                ( remainder,
+                                  Ast.Mod,
+                                  Ir.Reg distance,
+                                  Ir.Imm stride );
+                              Ir.Binary
+                                ( has_remainder,
+                                  Ast.Ne,
+                                  Ir.Reg remainder,
+                                  Ir.Imm 0 );
+                              Ir.Binary
+                                ( trip,
+                                  Ast.Add,
+                                  Ir.Reg quotient,
+                                  Ir.Reg has_remainder ) ] )
+                      in
+                      let safe = fresh_reg () in
+                      let label_base =
+                        ".L_closed_form" ^ header_label
+                      in
+                      let fallback_label =
+                        fresh_label label_base "_fallback"
+                      in
+                      let done_label = fresh_label label_base "_done" in
+                      let range_delta =
+                        if inclusive then stride else stride - 1
+                      in
+                      let range_threshold =
+                        if ascending then
+                          Int32.to_int Int32.max_int - range_delta
+                        else Int32.to_int Int32.min_int + range_delta
+                      in
+                      let range_guard =
+                        if range_delta = 0 then []
+                        else
+                          let range_safe = fresh_reg () in
+                          let range_op =
+                            if ascending then Ast.Le else Ast.Ge
+                          in
+                          [ Ir.Binary
+                              ( range_safe,
+                                range_op,
+                                Ir.Reg bound,
+                                Ir.Imm range_threshold );
+                            Ir.BranchZero
+                              (Ir.Reg range_safe, fallback_label) ]
+                      in
+                      let trip_safe_operand, trip_safe_op =
+                        if stride = 1 && inclusive then
+                          (Ir.Reg trip, Ast.Gt)
+                        else if inclusive then
+                          (Ir.Reg distance, Ast.Ge)
+                        else (Ir.Reg distance, Ast.Gt)
+                      in
+                      let safety_code =
+                        distance_code @ range_guard @ trip_code
+                        @ [ Ir.Binary
+                              ( safe,
+                                trip_safe_op,
+                                trip_safe_operand,
+                                Ir.Imm 0 );
+                            Ir.BranchZero
+                              (Ir.Reg safe, fallback_label) ]
+                      in
+                      let reduction_code =
+                        match accumulator with
+                        | None -> []
+                        | Some accumulator ->
+                            let base_code, base = operand_sum operands in
+                            let base_scale, base_contribution =
+                              match base with
+                              | Ir.Imm value ->
+                                  scale_by_constant (Ir.Reg trip) value
+                              | Ir.Reg _ ->
+                                  let contribution = fresh_reg () in
+                                  ( [ Ir.Binary
+                                        ( contribution,
+                                          Ast.Mul,
+                                          Ir.Reg trip,
+                                          base ) ],
+                                    Ir.Reg contribution )
+                            in
+                            let slope =
+                              List.fold_left
+                                (fun slope -> function
+                                  | Ir.Imm _ -> slope
+                                  | Ir.Reg reg ->
+                                      slope
+                                      + (IntMap.find_opt reg updates
+                                        |> Option.value ~default:0))
+                                0 operands
+                              |> i32
+                            in
+                            let triangular_code, slope_contribution =
+                              if slope = 0 then ([], Ir.Imm 0)
+                              else
+                                let half = fresh_reg () in
+                                let twice_half = fresh_reg () in
+                                let parity = fresh_reg () in
+                                let adjusted = fresh_reg () in
+                                let triangular = fresh_reg () in
+                                let scaled_code, scaled =
+                                  scale_by_constant (Ir.Reg triangular) slope
+                                in
+                                ( [ Ir.Binary
+                                      (half, Ast.Div, Ir.Reg trip, Ir.Imm 2);
+                                    Ir.ShiftLeft
+                                      (twice_half, Ir.Reg half, 1);
+                                    Ir.Binary
+                                      ( parity,
+                                        Ast.Sub,
+                                        Ir.Reg trip,
+                                        Ir.Reg twice_half );
+                                    Ir.Binary
+                                      ( adjusted,
+                                        Ast.Sub,
+                                        Ir.Reg trip,
+                                        Ir.Imm 1 );
+                                    Ir.Binary
+                                      ( adjusted,
+                                        Ast.Add,
+                                        Ir.Reg adjusted,
+                                        Ir.Reg parity );
+                                    Ir.Binary
+                                      ( triangular,
+                                        Ast.Mul,
+                                        Ir.Reg half,
+                                        Ir.Reg adjusted ) ]
+                                  @ scaled_code,
+                                  scaled )
+                            in
+                            let add_contribution operand =
+                              match operand with
+                              | Ir.Imm 0 -> []
+                              | operand ->
+                                  [ Ir.Binary
+                                      ( accumulator,
+                                        Ast.Add,
+                                        Ir.Reg accumulator,
+                                        operand ) ]
+                            in
+                            base_code @ base_scale
+                            @ add_contribution base_contribution
+                            @ triangular_code
+                            @ add_contribution slope_contribution
+                      in
+                      let update_code =
+                        updates |> IntMap.bindings
+                        |> List.concat_map (fun (reg, step) ->
+                               if step = 1 then
+                                 [ Ir.Binary
+                                     ( reg,
+                                       Ast.Add,
+                                       Ir.Reg reg,
+                                       Ir.Reg trip ) ]
+                               else if step = -1 then
+                                 [ Ir.Binary
+                                     ( reg,
+                                       Ast.Sub,
+                                       Ir.Reg reg,
+                                       Ir.Reg trip ) ]
+                               else
+                                 let scale_code, scaled =
+                                   scale_by_constant (Ir.Reg trip) step
+                                 in
+                                 scale_code
+                                 @ [ Ir.Binary
+                                       ( reg,
+                                         Ast.Add,
+                                         Ir.Reg reg,
+                                         scaled ) ])
+                      in
+                      let fast_path =
+                        reduction_code @ update_code
+                      in
+                      Some
+                        ( latch,
+                          [ Ir.Label header_label ]
+                          @ safety_code
+                          @ fast_path
+                          @ [ Ir.Jump done_label;
+                              Ir.Label fallback_label ]
+                          @ iteration_body
+                          @ [ cfg.Cfg.instrs.(latch - 1);
+                              Ir.BranchZero
+                                (Ir.Reg branch_condition, fallback_label);
+                              Ir.Label done_label ] ))
+              | _ -> None)
+          | _ -> None)
       | _ -> None
   in
   let replacements =
@@ -2316,13 +2753,15 @@ let run ~enabled (program : Ir.program) =
       |> inline_fix 4
       |> remove_unreachable_funcs
       |> List.map (fun func ->
-             if body_has_call func.Ir.body then func
-             else
-               { func with
-                 Ir.body =
-                   func.Ir.body
-                   |> unroll_static_loops
-                   |> unroll_dynamic_loops
-                   |> materialize_loop_bounds })
+             let body =
+               func.Ir.body
+               |> unroll_static_loops
+               |> close_dynamic_linear_loops
+               |> unroll_dynamic_loops
+             in
+             let body =
+               if body_has_call body then body else materialize_loop_bounds body
+             in
+             { func with Ir.body = body })
     in
     { program with Ir.funcs = funcs }
