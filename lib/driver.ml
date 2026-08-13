@@ -19,7 +19,7 @@ let compile ?(optimize = false) source =
   |> Sema.check_program
   |> Irgen.lower_program
   |> Optimize.run ~enabled:optimize
-  |> Codegen.emit_program
+  |> Codegen.emit_program ~magic_division:optimize
 
 let read_stdin () =
   let buffer = Buffer.create 4096 in

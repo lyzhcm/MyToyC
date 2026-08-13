@@ -920,6 +920,12 @@ int main() {
   expect_opt_compile_lacks
     "int g=9; int main(){ int i=0; int s=0; while(i<1000){ s=s+g%7; i=i+1; } return s; }"
     [ "  rem " ];
+  expect_compile_contains
+    "int g=9; int main(){ int i=0; int s=0; while(i<1000){ s=s+g%7; i=i+1; } return s; }"
+    [ "  rem " ];
+  expect_run_result
+    "int a=1; int b=2; int c=3; int d=4; int e=5; int f=6; int g=7; int h=8; int i=9; int j=10; int k=11; int l=12; int m=13; int n=14; int o=15; int main(){ return a+b+c+d+e+f+g+h+i+j+k+l+m+n+o; }"
+    120;
   expect_opt_run_result
     "int g = 0; int main(){ int i = 0; while (i < 3) { g = g + 1; i = i + 1; } return g; }"
     3;

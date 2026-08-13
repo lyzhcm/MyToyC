@@ -301,7 +301,7 @@ let operand_reg allocation fallback = function
       | Regalloc.Stack slot ->
           (emit_load_word fallback "s0" (slot_offset slot), fallback))
 
-let emit_binop allocation dest op lhs rhs =
+let emit_binop ~magic_division allocation dest op lhs rhs =
   let lhs_tmp = "t0" in
   let rhs_tmp = "t1" in
   let dest_tmp = result_target allocation dest "t2" in
@@ -373,7 +373,8 @@ let emit_binop allocation dest op lhs rhs =
       operand_load
       ^ emit_signed_mod_pow2 dest_tmp operand_reg (log2 (-imm))
       |> store_result
-  | Ast.Div, operand, Ir.Imm imm when has_magic_division imm ->
+  | Ast.Div, operand, Ir.Imm imm
+    when magic_division && has_magic_division imm ->
       let operand_load, operand_reg = operand_reg allocation lhs_tmp operand in
       let preserve_source, source =
         if operand_reg = dest_tmp then (emit_move "t0" operand_reg, "t0")
@@ -381,7 +382,8 @@ let emit_binop allocation dest op lhs rhs =
       in
       operand_load ^ preserve_source ^ emit_magic_quotient dest_tmp source imm
       |> store_result
-  | Ast.Mod, operand, Ir.Imm imm when has_magic_division imm ->
+  | Ast.Mod, operand, Ir.Imm imm
+    when magic_division && has_magic_division imm ->
       let operand_load, operand_reg = operand_reg allocation lhs_tmp operand in
       let preserve_source, source =
         if operand_reg = dest_tmp then (emit_move "t0" operand_reg, "t0")
@@ -616,12 +618,13 @@ let emit_branch_compare allocation op lhs rhs label =
         | _ -> ""
       in
       lhs_load ^ rhs_load ^ branch
-let emit_instr allocation use_frame use_frame_pointer = function
+let emit_instr ~magic_division allocation use_frame use_frame_pointer = function
   | Ir.LoadParam (dest, index) ->
       emit_load_param allocation use_frame_pointer dest index
   | Ir.Move (dest, operand) -> emit_move_instr allocation dest operand
   | Ir.Unary (dest, op, operand) -> emit_unop allocation dest op operand
-  | Ir.Binary (dest, op, lhs, rhs) -> emit_binop allocation dest op lhs rhs
+  | Ir.Binary (dest, op, lhs, rhs) ->
+      emit_binop ~magic_division allocation dest op lhs rhs
   | Ir.ShiftLeft (dest, operand, amount) ->
       emit_shift_left allocation dest operand amount
   | Ir.LoadGlobal (dest, name) -> emit_load_global allocation dest name
@@ -634,7 +637,7 @@ let emit_instr allocation use_frame use_frame_pointer = function
   | Ir.Jump label -> Printf.sprintf "  j %s\n" label
   | Ir.Return operand -> emit_return allocation use_frame use_frame_pointer operand
 
-let emit_instrs allocation use_frame use_frame_pointer body =
+let emit_instrs ~magic_division allocation use_frame use_frame_pointer body =
   let rec loop acc = function
     | Ir.LoadParam (dest, _) :: rest when not (reg_used_later dest rest) ->
         loop acc rest
@@ -646,7 +649,7 @@ let emit_instrs allocation use_frame use_frame_pointer body =
         loop (emit_unop allocation dest op operand :: acc) rest
     | Ir.Binary (tmp, op, lhs, rhs) :: Ir.Move (dest, Ir.Reg source) :: rest
       when tmp = source && not (reg_used_later tmp rest) ->
-        loop (emit_binop allocation dest op lhs rhs :: acc) rest
+        loop (emit_binop ~magic_division allocation dest op lhs rhs :: acc) rest
     | Ir.ShiftLeft (tmp, operand, amount)
       :: Ir.Move (dest, Ir.Reg source) :: rest
       when tmp = source && not (reg_used_later tmp rest) ->
@@ -669,7 +672,10 @@ let emit_instrs allocation use_frame use_frame_pointer body =
               | _ -> false) ->
         loop (emit_branch_compare allocation op lhs rhs label :: acc) rest
     | instr :: rest ->
-        loop (emit_instr allocation use_frame use_frame_pointer instr :: acc) rest
+        loop
+          (emit_instr ~magic_division allocation use_frame use_frame_pointer instr
+          :: acc)
+          rest
     | [] -> String.concat "" (List.rev acc)
   in
   loop [] body
@@ -701,7 +707,7 @@ let can_omit_frame func allocation =
 let need_frame_pointer func allocation =
   allocation.Regalloc.stack_slots > 0 || max_param_index func.Ir.body >= 8
 
-let emit_func func =
+let emit_func ~magic_division func =
   let allocation = Regalloc.allocate func in
   let use_frame = not (can_omit_frame func allocation) in
   let use_frame_pointer = use_frame && need_frame_pointer func allocation in
@@ -728,12 +734,13 @@ let emit_func func =
       ^ save_s0
   in
   Printf.sprintf ".globl %s\n%s:\n%s%s" (asm_symbol func.Ir.name) (asm_symbol func.name) prologue
-    (emit_instrs allocation use_frame use_frame_pointer func.body)
+    (emit_instrs ~magic_division allocation use_frame use_frame_pointer func.body)
   |> peephole_asm
 
-let emit_program (program : Ir.program) =
+let emit_program ?(magic_division = false) (program : Ir.program) =
   let data_section =
     if program.globals = [] then ""
     else ".data\n" ^ (program.globals |> List.map emit_global |> String.concat "")
   in
-  data_section ^ ".text\n" ^ (program.funcs |> List.map emit_func |> String.concat "\n")
+  data_section ^ ".text\n"
+  ^ (program.funcs |> List.map (emit_func ~magic_division) |> String.concat "\n")
