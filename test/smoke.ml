@@ -802,6 +802,58 @@ int main() {
   expect_opt_run_result
     "int f(int n){ int i=0; int x=1; while(i<n){ x=x*3+i; i=i+1; } return x; } int main(){ return f(5); }"
     301;
+  let expected_affine = ref 1l in
+  for _ = 1 to 100000 do
+    expected_affine :=
+      Int32.add (Int32.mul !expected_affine 1664525l) 1013904223l
+  done;
+  expect_opt_run_result
+    "int main(){ int i=0; int x=1; while(i<100000){ x=x*1664525+1013904223; i=i+1; } return x+i; }"
+    Int32.(to_int (add !expected_affine 100000l));
+  expect_opt_compile_contains
+    "int main(){ int i=0; int x=1; while(i<100000){ x=x*1664525+1013904223; i=i+1; } return x+i; }"
+    [ "513905281"; "180235552"; "100000" ];
+  expect_opt_compile_lacks
+    "int main(){ int i=0; int x=1; while(i<100000){ x=x*1664525+1013904223; i=i+1; } return x+i; }"
+    [ "blt "; "bne "; "beqz "; "  li t1, 1664525\n  mul" ];
+  let expected_scale_only = ref 7l in
+  for _ = 1 to 64 do
+    expected_scale_only := Int32.mul !expected_scale_only 3l
+  done;
+  expect_opt_run_result
+    "int main(){ int i=0; int x=7; while(i<64){ x=x*3; i=i+1; } return x+i; }"
+    Int32.(to_int (add !expected_scale_only 64l));
+  expect_opt_compile_lacks
+    "int main(){ int i=0; int x=7; while(i<64){ x=x*3; i=i+1; } return x+i; }"
+    [ "blt "; "bne "; "beqz " ];
+  expect_opt_compile_contains
+    "int main(){ int i=0; int x=1; while(i<16){ x=x*3+7; i=i+1; } return x+i; }"
+    [ "blt " ];
+  let affine_expected start scale offset iterations final_iv =
+    let value = ref (Int32.of_int start) in
+    for _ = 1 to iterations do
+      value :=
+        Int32.add (Int32.mul !value (Int32.of_int scale))
+          (Int32.of_int offset)
+    done;
+    Int32.(to_int (add !value (of_int final_iv)))
+  in
+  List.iter
+    (fun (source, expected) -> expect_opt_run_result source expected)
+    [ ( "int main(){ int i=-31; int x=17; while(i<130){ x=x*(-3)-19; i=i+2; } return x+i; }",
+        affine_expected 17 (-3) (-19) 81 131 );
+      ( "int main(){ int i=190; int x=-5; while(i>0){ x=x*5-11; i=i-3; } return x+i; }",
+        affine_expected (-5) 5 (-11) 64 (-2) );
+      ( "int main(){ int i=0; int x=9; while(i<=126){ x=x*(-7)+23; i=i+2; } return x+i; }",
+        affine_expected 9 (-7) 23 64 128 );
+      ( "int main(){ int i=126; int x=3; while(i>=0){ x=x*9+1; i=i-2; } return x+i; }",
+        affine_expected 3 9 1 64 (-2) ) ];
+  expect_opt_run_result
+    "int seed=17; int main(){ int i=0; int x=seed; while(i<100000){ x=x*1664525+1013904223; i=i+1; } return x+i; }"
+    (affine_expected 17 1664525 1013904223 100000 100000);
+  expect_opt_compile_contains
+    "int seed=17; int main(){ int i=0; int x=seed; while(i<100000){ x=x*1664525+1013904223; i=i+1; } return x+i; }"
+    [ "lw "; "513905281"; "180235552" ];
   expect_opt_run_result
     "int f(int n){ int i=0; int s=0; while(i<n){ s=s+1; n=n-1; i=i+1; } return s; } int main(){ return f(10); }"
     5;

@@ -1610,6 +1610,232 @@ let analyze_linear_reductions iv iteration_body =
   in
   collect IntSet.empty [] iteration_body
 
+type affine_recurrence = {
+  affine_accumulator : int;
+  affine_scale : int;
+  affine_offset : int;
+}
+
+let split_affine_recurrence iv iteration_body =
+  let multiplication = function
+    | Ir.Binary (dest, Ast.Mul, Ir.Reg source, Ir.Imm scale)
+      when source <> iv ->
+        Some (source, dest, scale)
+    | Ir.Binary (dest, Ast.Mul, Ir.Imm scale, Ir.Reg source)
+      when source <> iv ->
+        Some (source, dest, scale)
+    | Ir.ShiftLeft (dest, Ir.Reg source, amount)
+      when source <> iv && amount > 0 && amount < 31 ->
+        Some (source, dest, 1 lsl amount)
+    | _ -> None
+  in
+  let add_immediate current = function
+    | Ir.Binary (dest, Ast.Add, Ir.Reg source, Ir.Imm value)
+      when source = current ->
+        Some (dest, value)
+    | Ir.Binary (dest, Ast.Add, Ir.Imm value, Ir.Reg source)
+      when source = current ->
+        Some (dest, value)
+    | Ir.Binary (dest, Ast.Sub, Ir.Reg source, Ir.Imm value)
+      when source = current && value <> Int32.to_int Int32.min_int ->
+        Some (dest, -value)
+    | _ -> None
+  in
+  let rec follow accumulator current offset = function
+    | instr :: rest -> (
+        match add_immediate current instr with
+        | Some (dest, value) ->
+            follow accumulator dest (i32 (offset + value)) rest
+        | None when current = accumulator -> Some (offset, instr :: rest)
+        | None -> None)
+    | [] when current = accumulator -> Some (offset, [])
+    | [] -> None
+  in
+  match iteration_body with
+  | first :: rest -> (
+      match multiplication first with
+      | Some (accumulator, current, scale)
+        when scale <> 0 && scale <> 1 -> (
+          match follow accumulator current 0 rest with
+          | Some (offset, update_instrs) -> (
+              match collect_linear_updates update_instrs with
+              | Some updates
+                when IntMap.cardinal updates = 1
+                     && IntMap.mem iv updates
+                     && not (IntMap.mem accumulator updates) ->
+                  Some
+                    { affine_accumulator = accumulator;
+                      affine_scale = scale;
+                      affine_offset = offset }
+              | _ -> None)
+          | None -> None)
+      | _ -> None)
+  | [] -> None
+
+(* Compute the coefficients of a repeated affine transform modulo 2^32. *)
+let affine_power scale offset exponent =
+  let rec power result_scale result_offset base_scale base_offset exponent =
+    if exponent = 0L then (result_scale, result_offset)
+    else
+      let result_scale, result_offset =
+        if Int64.logand exponent 1L = 0L then
+          (result_scale, result_offset)
+        else
+          ( Int32.mul base_scale result_scale,
+            Int32.add (Int32.mul base_scale result_offset) base_offset )
+      in
+      let base_offset =
+        Int32.add (Int32.mul base_scale base_offset) base_offset
+      in
+      let base_scale = Int32.mul base_scale base_scale in
+      power result_scale result_offset base_scale base_offset
+        (Int64.shift_right_logical exponent 1)
+  in
+  let scale, offset =
+    power 1l 0l (Int32.of_int scale) (Int32.of_int offset) exponent
+  in
+  (Int32.to_int scale, Int32.to_int offset)
+
+let accelerate_static_affine_loops body =
+  let cfg = Cfg.of_instrs body in
+  let count = Array.length cfg.Cfg.instrs in
+  let doms = dominators cfg in
+  let def_counts = definition_counts body in
+  let find_start header iv =
+    let rec search index =
+      if index < 0 then None
+      else
+        match instr_def cfg.Cfg.instrs.(index) with
+        | Some dest when dest = iv -> (
+            match cfg.Cfg.instrs.(index) with
+            | Ir.Move (_, Ir.Imm start) -> Some start
+            | _ -> None)
+        | _ -> search (index - 1)
+    in
+    search (header - 1)
+  in
+  let flip_comparison = function
+    | Ast.Lt -> Some Ast.Gt
+    | Ast.Gt -> Some Ast.Lt
+    | Ast.Le -> Some Ast.Ge
+    | Ast.Ge -> Some Ast.Le
+    | Ast.Eq -> Some Ast.Eq
+    | Ast.Ne -> Some Ast.Ne
+    | Ast.Add | Ast.Sub | Ast.Mul | Ast.Div | Ast.Mod | Ast.LAnd | Ast.LOr ->
+        None
+  in
+  let normalized_static_bound iv op lhs rhs =
+    match (lhs, rhs) with
+    | Ir.Reg lhs, Ir.Imm bound when lhs = iv -> Some (op, bound)
+    | Ir.Imm bound, Ir.Reg rhs when rhs = iv ->
+        flip_comparison op |> Option.map (fun op -> (op, bound))
+    | _ -> None
+  in
+  let candidate header latch =
+    if latch - header < 3 then None
+    else
+      let body_size = latch - header - 2 in
+      let iteration_body =
+        Array.sub cfg.Cfg.instrs (header + 1) body_size |> Array.to_list
+      in
+      match
+        ( cfg.Cfg.instrs.(header),
+          List.rev iteration_body,
+          cfg.Cfg.instrs.(latch - 1),
+          cfg.Cfg.instrs.(latch) )
+      with
+      | ( Ir.Label header_label,
+          update :: _,
+          Ir.Binary (condition, comparison, lhs, rhs),
+          Ir.BranchZero (Ir.Reg branch_condition, target) )
+        when condition = branch_condition && target = header_label -> (
+          match linear_update update with
+          | Some (iv, step)
+            when step <> 0
+                 && Option.value (IntMap.find_opt iv def_counts) ~default:0 = 2
+                 &&
+                 List.fold_left
+                   (fun definitions instr ->
+                     match instr_def instr with
+                     | Some dest when dest = iv -> definitions + 1
+                     | _ -> definitions)
+                   0 iteration_body
+                 = 1 -> (
+              match
+                ( normalized_static_bound iv comparison lhs rhs,
+                  find_start header iv,
+                  split_affine_recurrence iv iteration_body )
+              with
+              | ( Some (inverse_op, bound),
+                  Some start,
+                  Some { affine_accumulator; affine_scale; affine_offset } ) -> (
+                  match static_loop_trip_count inverse_op start bound step with
+                  | Some trip
+                    when trip >= 64L
+                         && trip <= Int64.of_int32 Int32.max_int ->
+                      let final_iv =
+                        Int64.(add (of_int start) (mul trip (of_int step)))
+                        |> Int64.to_int
+                      in
+                      let combined_scale, combined_offset =
+                        affine_power affine_scale affine_offset trip
+                      in
+                      let recurrence_code =
+                        if combined_scale = 0 then
+                          [ Ir.Move
+                              (affine_accumulator, Ir.Imm combined_offset) ]
+                        else
+                          (if combined_scale = 1 then []
+                           else
+                             [ Ir.Binary
+                                 ( affine_accumulator,
+                                   Ast.Mul,
+                                   Ir.Reg affine_accumulator,
+                                   Ir.Imm combined_scale ) ])
+                          @
+                          if combined_offset = 0 then []
+                          else
+                            [ Ir.Binary
+                                ( affine_accumulator,
+                                  Ast.Add,
+                                  Ir.Reg affine_accumulator,
+                                  Ir.Imm combined_offset ) ]
+                      in
+                      Some
+                        ( latch,
+                          [ Ir.Label header_label ]
+                          @ recurrence_code
+                          @ [ Ir.Move (iv, Ir.Imm final_iv) ] )
+                  | _ -> None)
+              | _ -> None)
+          | _ -> None)
+      | _ -> None
+  in
+  let replacements =
+    List.init count (fun index ->
+        cfg.Cfg.succs.(index)
+        |> List.filter_map (fun header ->
+               if dominates doms header index then
+                 match candidate header index with
+                 | Some replacement -> Some (header, replacement)
+                 | None -> None
+               else None))
+    |> List.concat
+    |> List.fold_left
+         (fun replacements (header, replacement) ->
+           IntMap.add header replacement replacements)
+         IntMap.empty
+  in
+  let rec rebuild index acc =
+    if index >= count then List.rev acc
+    else
+      match IntMap.find_opt index replacements with
+      | Some (latch, replacement) ->
+          rebuild (latch + 1) (List.rev_append replacement acc)
+      | None -> rebuild (index + 1) (cfg.Cfg.instrs.(index) :: acc)
+  in
+  rebuild 0 []
+
 let summarize_unrolled_body ?(use_shift = true) fresh_reg factor iv
     iteration_body =
   match analyze_linear_reduction iv iteration_body with
@@ -2801,6 +3027,7 @@ let run ~enabled (program : Ir.program) =
              let body =
                func.Ir.body
                |> close_linear_loops
+               |> accelerate_static_affine_loops
                |> unroll_static_loops
                |> unroll_dynamic_loops
              in
