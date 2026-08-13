@@ -110,6 +110,77 @@ let emit_signed_mod_pow2 target source amount =
       "  srai t1, %s, 31\n  srli t1, t1, %d\n  add t1, %s, t1\n  srai t1, t1, %d\n  slli t1, t1, %d\n  sub %s, %s, t1\n"
       source (32 - amount) source amount amount target source
 
+type division_magic = {
+  multiplier : int;
+  shift : int;
+}
+
+(* Compute the signed reciprocal used by the RV32 [mulh]-based division
+   sequence.  This is an exact 32-bit transform, not an approximation. *)
+let division_magic divisor =
+  let mask = 0xFFFFFFFFL in
+  let two31 = 0x80000000L in
+  let truncate value = Int64.logand value mask in
+  let signed value =
+    if Int64.compare value two31 >= 0 then Int64.sub value 0x100000000L
+    else value
+  in
+  let divisor64 = Int64.of_int divisor in
+  let magnitude = Int64.abs divisor64 in
+  let t = Int64.add two31 (if divisor < 0 then 1L else 0L) in
+  let anc = Int64.sub (Int64.sub t 1L) (Int64.rem (Int64.sub t 1L) magnitude) in
+  let power = ref 31 in
+  let q1 = ref (Int64.div two31 anc) in
+  let r1 = ref (Int64.rem two31 anc) in
+  let q2 = ref (Int64.div two31 magnitude) in
+  let r2 = ref (Int64.rem two31 magnitude) in
+  let settled = ref false in
+  while not !settled do
+    incr power;
+    q1 := truncate (Int64.mul !q1 2L);
+    r1 := truncate (Int64.mul !r1 2L);
+    if Int64.compare !r1 anc >= 0 then (
+      q1 := truncate (Int64.add !q1 1L);
+      r1 := Int64.sub !r1 anc);
+    q2 := truncate (Int64.mul !q2 2L);
+    r2 := truncate (Int64.mul !r2 2L);
+    if Int64.compare !r2 magnitude >= 0 then (
+      q2 := truncate (Int64.add !q2 1L);
+      r2 := Int64.sub !r2 magnitude);
+    let delta = Int64.sub magnitude !r2 in
+    settled :=
+      Int64.compare !q1 delta > 0
+      || (Int64.equal !q1 delta && Int64.equal !r1 0L)
+  done;
+  let multiplier = truncate (Int64.add !q2 1L) in
+  let multiplier = if divisor < 0 then truncate (Int64.neg multiplier) else multiplier in
+  { multiplier = Int64.to_int (signed multiplier); shift = !power - 32 }
+
+let has_magic_division divisor =
+  divisor <> 0
+  && divisor <> 1
+  && divisor <> (-1)
+  && divisor <> Int32.to_int Int32.min_int
+  && not (is_power_of_two divisor)
+  && not (divisor < 0 && is_power_of_two (-divisor))
+
+let emit_magic_quotient target source divisor =
+  let { multiplier; shift } = division_magic divisor in
+  let correction =
+    if divisor > 0 && multiplier < 0 then
+      Printf.sprintf "  add %s, %s, %s\n" target target source
+    else if divisor < 0 && multiplier > 0 then
+      Printf.sprintf "  sub %s, %s, %s\n" target target source
+    else ""
+  in
+  let shift_code =
+    if shift = 0 then "" else Printf.sprintf "  srai %s, %s, %d\n" target target shift
+  in
+  Printf.sprintf "  li t1, %d\n  mulh %s, %s, t1\n" multiplier target source
+  ^ correction
+  ^ shift_code
+  ^ Printf.sprintf "  srli t1, %s, 31\n  add %s, %s, t1\n" target target target
+
 let save_area_size (allocation : Regalloc.allocation) use_frame_pointer =
   (List.length allocation.used_regs * 4) + 4
   + if use_frame_pointer then 4 else 0
@@ -301,6 +372,26 @@ let emit_binop allocation dest op lhs rhs =
       let operand_load, operand_reg = operand_reg allocation lhs_tmp operand in
       operand_load
       ^ emit_signed_mod_pow2 dest_tmp operand_reg (log2 (-imm))
+      |> store_result
+  | Ast.Div, operand, Ir.Imm imm when has_magic_division imm ->
+      let operand_load, operand_reg = operand_reg allocation lhs_tmp operand in
+      let preserve_source, source =
+        if operand_reg = dest_tmp then (emit_move "t0" operand_reg, "t0")
+        else ("", operand_reg)
+      in
+      operand_load ^ preserve_source ^ emit_magic_quotient dest_tmp source imm
+      |> store_result
+  | Ast.Mod, operand, Ir.Imm imm when has_magic_division imm ->
+      let operand_load, operand_reg = operand_reg allocation lhs_tmp operand in
+      let preserve_source, source =
+        if operand_reg = dest_tmp then (emit_move "t0" operand_reg, "t0")
+        else ("", operand_reg)
+      in
+      operand_load
+      ^ preserve_source
+      ^ emit_magic_quotient dest_tmp source imm
+      ^ Printf.sprintf "  li t1, %d\n  mul %s, %s, t1\n  sub %s, %s, %s\n"
+          imm dest_tmp dest_tmp dest_tmp source dest_tmp
       |> store_result
   | Ast.LAnd, _, _ | Ast.LOr, _, _ ->
       let load = emit_load allocation lhs_tmp lhs ^ emit_load allocation rhs_tmp rhs in

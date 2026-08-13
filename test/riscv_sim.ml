@@ -9,6 +9,7 @@ type instr =
   | Add of string * string * string
   | Sub of string * string * string
   | Mul of string * string * string
+  | Mulh of string * string * string
   | Slli of string * string * int
   | Srai of string * string * int
   | Srli of string * string * int
@@ -85,6 +86,7 @@ let parse_instruction line =
   | "add", [ rd; rs1; rs2 ] -> Add (rd, rs1, rs2)
   | "sub", [ rd; rs1; rs2 ] -> Sub (rd, rs1, rs2)
   | "mul", [ rd; rs1; rs2 ] -> Mul (rd, rs1, rs2)
+  | "mulh", [ rd; rs1; rs2 ] -> Mulh (rd, rs1, rs2)
   | "slli", [ rd; rs; amount ] -> Slli (rd, rs, parse_int amount)
   | "srai", [ rd; rs; amount ] -> Srai (rd, rs, parse_int amount)
   | "srli", [ rd; rs; amount ] -> Srli (rd, rs, parse_int amount)
@@ -240,6 +242,10 @@ let run ?(max_steps = 1000000) assembly =
         advance ()
     | Mul (rd, rs1, rs2) ->
         binop regs rd rs1 rs2 Int64.mul;
+        advance ()
+    | Mulh (rd, rs1, rs2) ->
+        let product = Int64.mul (get_reg regs rs1) (get_reg regs rs2) in
+        set_reg regs rd (Int64.shift_right product 32);
         advance ()
     | Slli (rd, rs, amount) ->
         set_reg regs rd (Int64.shift_left (get_reg regs rs) amount);

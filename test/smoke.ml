@@ -906,6 +906,21 @@ int main() {
     "int main(){ int i = 0; while (i < 1000) { int x = i * i; i = i + 1; } return 7; }"
     [ ".L_main_while_cond_"; "  mul " ];
   expect_opt_run_result
+    "int g=-20; int main(){ return g / 7; }"
+    (-2);
+  expect_opt_run_result
+    "int g=-20; int main(){ return g % 7; }"
+    (-6);
+  expect_opt_run_result
+    "int g=2147483647; int main(){ return g / -37; }"
+    (-58040098);
+  expect_opt_run_result
+    "int g=-2147483647; int main(){ return g % -37; }"
+    (-21);
+  expect_opt_compile_lacks
+    "int g=9; int main(){ int i=0; int s=0; while(i<1000){ s=s+g%7; i=i+1; } return s; }"
+    [ "  rem " ];
+  expect_opt_run_result
     "int g = 0; int main(){ int i = 0; while (i < 3) { g = g + 1; i = i + 1; } return g; }"
     3;
   expect_opt_compile_contains
