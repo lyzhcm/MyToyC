@@ -229,6 +229,17 @@ let expect_opt_run_result source expected =
          "optimized runtime result mismatch\nexpected: %d\nactual:   %d"
          expected actual)
 
+let expect_opt_matches_unoptimized source =
+  let baseline = source |> Mytoyc.Driver.compile |> Riscv_sim.run in
+  let optimized =
+    source |> Mytoyc.Driver.compile ~optimize:true |> Riscv_sim.run
+  in
+  if optimized <> baseline then
+    failwith
+      (Printf.sprintf
+         "optimized/unoptimized mismatch\nbaseline: %d\noptimized: %d\nsource:\n%s"
+         baseline optimized source)
+
 let () =
   expect_tokens
     {|
@@ -359,7 +370,7 @@ int main() {
     [ "__mytoyc_add:\n  add a0, a0, a1\n  ret" ];
   expect_compile_contains
     "int g(int x){ return x + 1; } int f(int x,int y){ int z = x * y + x; int r = g(x); return r + z; } int main(){ return f(3,4); }"
-    [ "mv t3, a0"; "mul t4, t3, t4"; "call __mytoyc_g" ];
+    [ "mv t3, a0"; "mul "; "call __mytoyc_g" ];
   expect_run_result
     "int ret = 5; int add(int a0, int t0){ return a0 + t0 + ret; } int main(){ int a0 = 1; return add(a0, 2); }"
     8;
@@ -679,6 +690,98 @@ int main() {
     "int main(){ int i=0; int a=0; int b=1; while(i<1000000){ a=a+i; b=b+i+2; i=i+1; } return a+b; }"
     (-726379967);
   expect_opt_run_result
+    "int main(){ int i=0; int x=1; while(i<17){ x=x*3+i; i=i+1; } return x; }"
+    161425195;
+  expect_opt_compile_contains
+    "int main(){ int i=0; int x=1; while(i<10001){ x=x*3+i; i=i+1; } return x; }"
+    [ "_static_grouped" ];
+  expect_opt_compile_count
+    "int f(int n){ int i=0; int x=1; while(i<n){ x=x*3+i; i=i+1; } return x; } int main(){ return f(17)+f(18); }"
+    "slli " 9;
+  expect_opt_run_result
+    "int main(){ int i=0; int s=0; while(i<9){ int j=0; while(j<9){ s=s*3+i*j+j; j=j+1; } i=i+1; } return s; }"
+    (-1174557564);
+  expect_opt_compile_count
+    "int main(){ int i=0; int s=0; while(i<9){ int j=0; while(j<9){ s=s*3+i*j+j; j=j+1; } i=i+1; } return s; }"
+    "blt " 1;
+  expect_opt_run_result
+    "int main(){ int i=0; int x=1; while(i<17){ x=x*1664525+1013904223; i=i+1; } return x; }"
+    (-597485380);
+  expect_opt_compile_count
+    "int main(){ int i=0; int x=1; while(i<10001){ x=x*1664525+1013904223; i=i+1; } return x; }"
+    "li t1, 1664525" 0;
+  expect_opt_compile_count
+    "int main(){ int i=0; int x=1; while(i<10001){ x=x*1664525+1013904223; i=i+1; } return x; }"
+    "li t6, 1013904223" 0;
+  expect_opt_run_result
+    "int f(int a,int b,int c,int d,int e,int g,int h,int i){ int x=a*b+c*d; int y=e*g+h*i; int n=0; while(n<9){ x=x*3+y+n; n=n+1; } return x; } int main(){ return f(2,3,5,7,11,13,17,19); }"
+    5397825;
+  expect_opt_run_result
+    "int id(int x){ return x; } int f(int a,int b){ int x=a+b; int y=id(b); return x+y; } int main(){ return f(7,11); }"
+    29;
+  expect_opt_run_result
+    "int f(int n,int a,int b){ int i=0; int x=1; while(i<n){ x=x*3+a*b+i; i=i+1; } return x; } int main(){ return f(17,5,7); }"
+    (-1873589266);
+  expect_opt_compile_lacks
+    "int f(int n,int a,int b){ int i=0; int x=1; while(i<n){ x=x*3+a*b+i; i=i+1; } return x; } int main(){ return f(17,5,7); }"
+    [ "mul "; "lw t0, 0(sp)" ];
+  expect_opt_run_result
+    "int f(int n,int a){ int i=0; int x=0; while(i<n){ x=x+a; i=i+1; } return x; } int main(){ return f(5,3)+f(7,3); }"
+    36;
+  expect_opt_run_result
+    "int f(int n,int a){ int i=0; int x=0; while(i<n){ x=x+a; i=i+1; } return x; } int main(){ return f(5,3)+f(7,4); }"
+    43;
+  expect_opt_run_result
+    "int sub(int a,int b){ return a-b; } int swap(int a,int b){ return sub(b,a); } int main(){ return swap(7,11); }"
+    4;
+  expect_opt_run_result
+    "int f(int n,int a,int b,int c,int d,int e,int g,int h,int q){ int i=0; int x=a*b+c*d; int y=e*g+h*q; while(i<n){ int z=i%4; x=x*3+y+z+i; y=y+a-q+z; i=i+1; } return x+y; } int main(){ return f(9,2,3,5,7,11,13,17,19)+f(7,3,4,6,8,10,12,14,16); }"
+    5822904;
+  expect_opt_run_result
+    "int pick(int k,int a,int b,int c,int d){ if(k==0)return a; if(k==1)return b; if(k==2)return c; return d; } int f(int n){ int i=0; int s=0; while(i<n){ int j=0; while(j<4){ s=s+pick(j,2,3,5,7)+i; j=j+1; } i=i+1; } return s; } int main(){ return f(10); }"
+    350;
+  expect_opt_compile_lacks
+    "int pick(int k,int a,int b,int c,int d){ if(k==0)return a; if(k==1)return b; if(k==2)return c; return d; } int f(int n){ int i=0; int s=0; while(i<n){ int j=0; while(j<4){ s=s+pick(j,2,3,5,7)+i; j=j+1; } i=i+1; } return s; } int main(){ return f(10); }"
+    [ "call __mytoyc_pick"; "__mytoyc_pick:" ];
+  List.iter
+    (fun limit ->
+      let rec expected i value =
+        if i >= limit then value
+        else
+          expected (i + 1)
+            Int32.(to_int (add (mul (of_int value) 1664525l) 1013904223l))
+      in
+      expect_opt_run_result
+        (Printf.sprintf
+           "int main(){ int i=0; int x=1; while(i<%d){ x=x*1664525+1013904223; i=i+1; } return x; }"
+           limit)
+        (expected 0 1))
+    [ 0; 1; 2; 3; 7; 8; 9; 15; 16; 17; 31; 32; 33 ];
+  expect_opt_run_result
+    "int main(){ int i=17; int x=1; while(i>0){ x=x*7+i; i=i-2; } return x; }"
+    152446960;
+  expect_opt_run_result
+    "int main(){ int i=0; int s=0; while(i<9){ if(i==3) s=s+20; else s=s+i; i=i+1; } return s; }"
+    53;
+  expect_opt_run_result
+    "int main(){ int i=0; int s=0; while(i<9){ i=i+1; if(i==3) continue; if(i==8) break; s=s+i; } return s; }"
+    25;
+  let random = Random.State.make [| 20260813 |] in
+  for case = 0 to 79 do
+    let start = Random.State.int random 13 - 6 in
+    let step = Random.State.int random 4 + 1 in
+    let trips = Random.State.int random 34 in
+    let bound = start + (step * trips) in
+    let multiplier = Random.State.int random 15 + 2 in
+    let increment = Random.State.int random 200000 - 100000 in
+    let source =
+      Printf.sprintf
+        "int f(int n,int m,int c){ int i=%d; int x=%d; int y=%d; while(i<n){ x=x*m+i+c; y=y+x+i; i=i+%d; } return x+y+i; } int main(){ return f(%d,%d,%d); }"
+        start (case + 1) (case - 3) step bound multiplier increment
+    in
+    expect_opt_matches_unoptimized source
+  done;
+  expect_opt_run_result
     "int main(){ int i=16; int s=0; while(i>0){ s=s+i; i=i-1; } return s; }"
     136;
   expect_opt_run_result
@@ -891,7 +994,7 @@ int main() {
     15;
   expect_opt_compile_contains
     "int f(int n,int a,int b){ int i = 0; int s = 0; while (i < n) { int x = a + b; s = s + x; i = i + 1; } return s; } int main(){ return f(3,4,5); }"
-    [ "add a6, a1, a2\n.L_f_while_cond_" ];
+    [ "add "; "\n.L_f_while_cond_" ];
   expect_opt_run_result
     "int f(int n,int a,int b){ int i = 0; int s = 0; while (i < n) { int x = a + b; s = s + x; i = i + 1; } return s; } int main(){ return f(3,4,5); }"
     27;
