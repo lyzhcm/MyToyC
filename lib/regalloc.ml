@@ -19,14 +19,19 @@ let arg_regs = [ "a0"; "a1"; "a2"; "a3"; "a4"; "a5"; "a6"; "a7" ]
 
 let leaf_temp_regs = [ "t3"; "t4"; "t5" ]
 
-let caller_saved_regs = arg_regs @ leaf_temp_regs
-
 let has_call body =
   List.exists
     (function
       | Ir.Call _ -> true
       | _ -> false)
     body
+
+let max_param_index body =
+  List.fold_left
+    (fun current -> function
+      | Ir.LoadParam (_, index) -> max current index
+      | _ -> current)
+    (-1) body
 
 let incoming_arg_reg index =
   if index < List.length arg_regs then Some (List.nth arg_regs index) else None
@@ -58,7 +63,7 @@ let leaf_extra_regs func =
   arg_regs @ leaf_temp_regs
 
 let allocatable_regs func =
-  if has_call func.Ir.body then caller_saved_regs @ callee_saved_regs
+  if has_call func.Ir.body then leaf_temp_regs @ callee_saved_regs
   else leaf_extra_regs func @ callee_saved_regs
 
 let location allocation vreg =
@@ -215,35 +220,19 @@ let call_live_regs cfg liveness =
     (0, IntSet.empty) cfg.Cfg.instrs
   |> snd
 
-let call_argument_regs body =
-  List.fold_left
-    (fun regs -> function
-      | Ir.Call (_, _, args) ->
-          List.fold_left
-            (fun regs -> function
-              | Ir.Imm _ -> regs
-              | Ir.Reg reg -> IntSet.add reg regs)
-            regs args
-      | _ -> regs)
-    IntSet.empty body
-
 let caller_saved_candidate phys vreg call_live =
-  List.mem phys caller_saved_regs && not (IntSet.mem vreg call_live)
+  List.mem phys leaf_temp_regs && not (IntSet.mem vreg call_live)
 
-let choose_location regs param_regs return_regs preferences call_live call_args
-    used_phys spill_slot reg neighbors allocation =
+let choose_location regs param_count param_regs return_regs preferences call_live used_phys spill_slot reg neighbors allocation =
   let usable phys =
-    ((not (List.mem phys caller_saved_regs))
-    || caller_saved_candidate phys reg call_live)
+    ((not (List.mem phys leaf_temp_regs)) || caller_saved_candidate phys reg call_live)
     &&
     match arg_reg_index phys with
     | None -> true
-    | Some _ -> (
-        if IntSet.mem reg call_args then false
-        else
-          match IntMap.find_opt reg param_regs with
-          | Some preferred -> preferred = phys
-          | None -> true)
+    | Some index -> (
+        match IntMap.find_opt reg param_regs with
+        | Some preferred -> preferred = phys
+        | None -> index >= param_count || IntMap.find_opt reg return_regs = Some phys)
   in
   let param_preferred =
     match IntMap.find_opt reg param_regs with
@@ -297,6 +286,7 @@ let choose_location regs param_regs return_regs preferences call_live call_args
 let allocate func =
   let regs = allocatable_regs func in
   let cfg, liveness, graph = build_graph func in
+  let param_count = max_param_index func.Ir.body + 1 in
   let param_regs = param_reg_preferences func.Ir.body in
   let preferences = move_preferences func.Ir.body in
   let weights = reg_weights cfg in
@@ -306,26 +296,9 @@ let allocate func =
     |> IntMap.filter (fun reg _ -> weight reg <= 4)
   in
   let call_live = call_live_regs cfg liveness in
-  let call_args = call_argument_regs func.Ir.body in
-  let precolored =
-    IntMap.fold
-      (fun reg phys allocation ->
-        if IntSet.mem reg call_live || IntSet.mem reg call_args then allocation
-        else IntMap.add reg (Phys phys) allocation)
-      param_regs IntMap.empty
-  in
-  let precolored_phys =
-    IntMap.fold
-      (fun _ location used ->
-        match location with
-        | Phys phys -> StringSet.add phys used
-        | Stack _ -> used)
-      precolored StringSet.empty
-  in
   let nodes =
     graph
     |> IntMap.bindings
-    |> List.filter (fun (reg, _) -> not (IntMap.mem reg precolored))
     |> List.sort (fun (lhs_reg, lhs_neighbors) (rhs_reg, rhs_neighbors) ->
            let weight_order = compare (weight rhs_reg) (weight lhs_reg) in
            if weight_order <> 0 then weight_order
@@ -337,11 +310,11 @@ let allocate func =
     List.fold_left
       (fun (allocation, used_phys, spill_slot) (reg, neighbors) ->
         let location, used_phys, spill_slot =
-          choose_location regs param_regs return_regs preferences call_live
-            call_args used_phys spill_slot reg neighbors allocation
+          choose_location regs param_count param_regs return_regs preferences call_live
+            used_phys spill_slot reg neighbors allocation
         in
         (IntMap.add reg location allocation, used_phys, spill_slot))
-      (precolored, precolored_phys, 0) nodes
+      (IntMap.empty, StringSet.empty, 0) nodes
   in
   let used_regs =
     callee_saved_regs

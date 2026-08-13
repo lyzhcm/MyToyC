@@ -1057,142 +1057,6 @@ let strength_reduce_iv body =
   in
   fix body
 
-let fits_imm12 value = value >= -2048 && value <= 2047
-
-let has_at_most_two_bits value =
-  let rec count bits value =
-    if value = 0 || bits > 2 then bits
-    else count (bits + (value land 1)) (value lsr 1)
-  in
-  value >= 0 && count 0 value <= 2
-
-let cheap_mul_immediate value =
-  if value = Int32.to_int Int32.min_int then false
-  else
-    let magnitude = abs value in
-    magnitude <= 1
-    || is_power_of_two magnitude
-    || (magnitude < Int32.to_int Int32.max_int
-       && is_power_of_two (magnitude + 1))
-    || has_at_most_two_bits magnitude
-
-let expensive_immediate op value =
-  match op with
-  | Ast.Add | Ast.Sub -> not (fits_imm12 value)
-  | Ast.Mul -> not (cheap_mul_immediate value)
-  | Ast.Div | Ast.Mod ->
-      value = 0
-      || value = Int32.to_int Int32.min_int
-      || not (is_power_of_two (abs value))
-  | Ast.Lt | Ast.Ge -> not (fits_imm12 value)
-  | Ast.Le | Ast.Gt ->
-      value = Int32.to_int Int32.max_int || not (fits_imm12 (value + 1))
-  | Ast.Eq | Ast.Ne -> value <> 0
-  | Ast.LAnd | Ast.LOr -> true
-
-let loop_expensive_immediates cfg nodes =
-  IntSet.fold
-    (fun node counts ->
-      let add value counts =
-        let count = IntMap.find_opt value counts |> Option.value ~default:0 in
-        IntMap.add value (count + 1) counts
-      in
-      match cfg.Cfg.instrs.(node) with
-      | Ir.Binary (_, op, Ir.Imm value, Ir.Reg _)
-        when expensive_immediate op value ->
-          add value counts
-      | Ir.Binary (_, op, Ir.Reg _, Ir.Imm value)
-        when expensive_immediate op value ->
-          add value counts
-      | _ -> counts)
-    nodes IntMap.empty
-
-let materialize_loop_immediates_once processed body =
-  let cfg = Cfg.of_instrs body in
-  let count = Array.length cfg.Cfg.instrs in
-  let doms = dominators cfg in
-  let next_reg = max_reg_body_for_iv body + 1 in
-  let backedges =
-    List.init count (fun index ->
-        cfg.Cfg.succs.(index)
-        |> List.filter_map (fun succ ->
-               if dominates doms succ index then Some (succ, index) else None))
-    |> List.concat
-  in
-  let candidate (header, latch) =
-    let nodes = natural_loop cfg header latch in
-    let header_label =
-      match cfg.Cfg.instrs.(header) with
-      | Ir.Label label -> Some label
-      | _ -> None
-    in
-    let rec take count = function
-      | _ when count = 0 -> []
-      | [] -> []
-      | value :: rest -> value :: take (count - 1) rest
-    in
-    let constants =
-      loop_expensive_immediates cfg nodes |> IntMap.bindings
-      |> List.filter (fun (_, count) -> count >= 3)
-      |> List.sort (fun (_, lhs_count) (_, rhs_count) ->
-             compare rhs_count lhs_count)
-      |> take 4
-    in
-    match (header_label, constants) with
-    | Some label, _ when StringSet.mem label processed -> None
-    | _, [] | None, _ -> None
-    | Some label, constants -> Some (header, label, nodes, constants)
-  in
-  match List.find_map candidate backedges with
-  | None -> None
-  | Some (header, header_label, nodes, constants) ->
-      let regs =
-        constants
-        |> List.mapi (fun index (value, _) -> (value, next_reg + index))
-        |> List.fold_left
-             (fun regs (value, reg) -> IntMap.add value reg regs)
-             IntMap.empty
-      in
-      let rewrite_operand op = function
-        | Ir.Imm value as operand when expensive_immediate op value -> (
-            match IntMap.find_opt value regs with
-            | Some reg -> Ir.Reg reg
-            | None -> operand)
-        | operand -> operand
-      in
-      let rewrite = function
-        | Ir.Binary (dest, op, lhs, rhs) ->
-            Ir.Binary
-              (dest, op, rewrite_operand op lhs, rewrite_operand op rhs)
-        | instr -> instr
-      in
-      Some
-        ( header_label,
-          cfg.Cfg.instrs
-          |> Array.to_list
-          |> List.mapi (fun index instr ->
-                 let loads =
-                   if index = header then
-                     constants
-                     |> List.map (fun (value, _) ->
-                            Ir.Move (IntMap.find value regs, Ir.Imm value))
-                   else []
-                 in
-                 let instr =
-                   if IntSet.mem index nodes then rewrite instr else instr
-                 in
-                 loads @ [ instr ])
-          |> List.concat )
-
-let materialize_loop_immediates body =
-  let rec fix processed body =
-    match materialize_loop_immediates_once processed body with
-    | None -> body
-    | Some (header_label, next) ->
-        fix (StringSet.add header_label processed) next
-  in
-  fix StringSet.empty body
-
 let promote_loop_globals_once body =
   let cfg = Cfg.of_instrs body in
   let count = Array.length cfg.Cfg.instrs in
@@ -1818,7 +1682,7 @@ let summarize_unrolled_body ?(use_shift = true) fresh_reg factor iv
       in
       Some (contributions @ add_offset @ aggregated_updates)
 
-let unroll_static_loops_once full_unroll_labels body =
+let unroll_static_loops body =
   let cfg = Cfg.of_instrs body in
   let count = Array.length cfg.Cfg.instrs in
   let doms = dominators cfg in
@@ -1828,16 +1692,6 @@ let unroll_static_loops_once full_unroll_labels body =
     let reg = !next_reg in
     incr next_reg;
     reg
-  in
-  let used_labels = ref (labels_in_body body) in
-  let label_counter = ref 0 in
-  let rec fresh_label base suffix =
-    let candidate = Printf.sprintf "%s%s_%d" base suffix !label_counter in
-    incr label_counter;
-    if StringSet.mem candidate !used_labels then fresh_label base suffix
-    else (
-      used_labels := StringSet.add candidate !used_labels;
-      candidate)
   in
   let find_start header iv =
     let rec search index =
@@ -1865,60 +1719,10 @@ let unroll_static_loops_once full_unroll_labels body =
     | _ -> None
   in
   let choose_factor trip body_size =
-    if body_size <= 10 && trip >= 8L then Some 8
-    else if body_size <= 20 && trip >= 4L then Some 4
-    else if body_size <= 30 && trip >= 2L then Some 2
+    if body_size <= 10 && Int64.rem trip 8L = 0L then Some 8
+    else if body_size <= 20 && Int64.rem trip 4L = 0L then Some 4
+    else if body_size <= 30 && Int64.rem trip 2L = 0L then Some 2
     else None
-  in
-  let should_fully_unroll trip body_size =
-    trip <= 16L
-    && Int64.mul trip (Int64.of_int body_size) <= 160L
-  in
-  let control_flow_unrollable iteration_body =
-    let labels = labels_in_body iteration_body in
-    let label_positions =
-      iteration_body
-      |> List.mapi (fun index -> function
-           | Ir.Label label -> Some (label, index)
-           | _ -> None)
-      |> List.filter_map Fun.id
-      |> List.fold_left
-           (fun positions (label, index) ->
-             StringMap.add label index positions)
-           StringMap.empty
-    in
-    iteration_body
-    |> List.mapi (fun index instr -> (index, instr))
-    |> List.for_all (fun (index, instr) ->
-           match instr with
-           | Ir.Move _ | Ir.Unary _ | Ir.Binary _ | Ir.ShiftLeft _
-           | Ir.LoadGlobal _ | Ir.StoreGlobal _ | Ir.Label _ ->
-               true
-           | Ir.BranchZero (_, target) | Ir.Jump target -> (
-               match StringMap.find_opt target label_positions with
-               | Some target_index ->
-                   StringSet.mem target labels && target_index > index
-               | None -> false)
-           | Ir.LoadParam _ | Ir.Call _ | Ir.Return _ -> false)
-  in
-  let clone_iteration iteration_body =
-    let label_map =
-      StringSet.fold
-        (fun label labels ->
-          StringMap.add label (fresh_label label "_fully_unrolled") labels)
-        (labels_in_body iteration_body) StringMap.empty
-    in
-    let rewrite_label label =
-      StringMap.find_opt label label_map |> Option.value ~default:label
-    in
-    List.map
-      (function
-        | Ir.Label label -> Ir.Label (rewrite_label label)
-        | Ir.BranchZero (operand, label) ->
-            Ir.BranchZero (operand, rewrite_label label)
-        | Ir.Jump label -> Ir.Jump (rewrite_label label)
-        | instr -> instr)
-      iteration_body
   in
   let candidate header latch =
     if latch - header < 3 then None
@@ -1927,10 +1731,6 @@ let unroll_static_loops_once full_unroll_labels body =
       let iteration_body =
         Array.sub cfg.Cfg.instrs (header + 1) body_size |> Array.to_list
       in
-      let straight_line =
-        List.for_all unrollable_loop_instr iteration_body
-      in
-      let safe_control_flow = control_flow_unrollable iteration_body in
       match
         ( cfg.Cfg.instrs.(header),
           List.rev iteration_body,
@@ -1943,7 +1743,7 @@ let unroll_static_loops_once full_unroll_labels body =
           Ir.BranchZero (Ir.Reg branch_condition, target) )
         when condition = branch_condition
              && target = header_label
-             && (straight_line || safe_control_flow) ->
+             && List.for_all unrollable_loop_instr iteration_body ->
           let iv_definitions =
             List.fold_left
               (fun definitions instr ->
@@ -1961,26 +1761,8 @@ let unroll_static_loops_once full_unroll_labels body =
             | Some step, Some start -> (
                 match static_loop_trip_count inverse_op start bound step with
                 | Some trip -> (
-                    if
-                      should_fully_unroll trip body_size
-                      && StringSet.mem header_label full_unroll_labels
-                    then
-                      let expanded =
-                        List.init (Int64.to_int trip) (fun _ ->
-                            clone_iteration iteration_body)
-                        |> List.concat
-                      in
-                      Some (latch, [ cfg.Cfg.instrs.(header) ] @ expanded)
-                    else if straight_line then
-                      match choose_factor trip body_size with
-                      | Some factor ->
-                        let remainder =
-                          Int64.rem trip (Int64.of_int factor) |> Int64.to_int
-                        in
-                        let peeled =
-                          List.init remainder (fun _ -> iteration_body)
-                          |> List.concat
-                        in
+                    match choose_factor trip body_size with
+                    | Some factor ->
                         let expanded =
                           match
                             summarize_unrolled_body fresh_reg factor iv
@@ -1991,24 +1773,13 @@ let unroll_static_loops_once full_unroll_labels body =
                               List.init factor (fun _ -> iteration_body)
                               |> List.concat
                         in
-                        let group_label =
-                          if remainder = 0 then header_label
-                          else fresh_label header_label "_static_grouped"
-                        in
-                        let group_header =
-                          if remainder = 0 then [] else [ Ir.Label group_label ]
-                        in
                         Some
                           ( latch,
                             [ cfg.Cfg.instrs.(header) ]
-                            @ peeled
-                            @ group_header
                             @ expanded
                             @ [ cfg.Cfg.instrs.(latch - 1);
-                                Ir.BranchZero
-                                  (Ir.Reg branch_condition, group_label) ] )
-                      | None -> None
-                    else None)
+                                cfg.Cfg.instrs.(latch) ] )
+                    | None -> None)
                 | None -> None)
             | _ -> None)
       | _ -> None
@@ -2037,49 +1808,6 @@ let unroll_static_loops_once full_unroll_labels body =
       | None -> rebuild (index + 1) (cfg.Cfg.instrs.(index) :: acc)
   in
   rebuild 0 []
-
-let unroll_static_loops body =
-  let cfg = Cfg.of_instrs body in
-  let doms = dominators cfg in
-  let backedges =
-    cfg.Cfg.succs
-    |> Array.to_list
-    |> List.mapi (fun index succs ->
-           succs
-           |> List.filter_map (fun header ->
-                  if dominates doms header index then Some (header, index)
-                  else None))
-    |> List.concat
-  in
-  let loops =
-    List.map
-      (fun (header, latch) ->
-        (header, latch, natural_loop cfg header latch))
-      backedges
-  in
-  let full_unroll_labels =
-    List.fold_left
-      (fun labels (header, latch, _) ->
-        let nested =
-          List.exists
-            (fun (outer_header, _, outer_nodes) ->
-              outer_header <> header
-              && IntSet.mem header outer_nodes
-              && IntSet.mem latch outer_nodes)
-            loops
-        in
-        if not nested then labels
-        else
-          match cfg.Cfg.instrs.(header) with
-          | Ir.Label label -> StringSet.add label labels
-          | _ -> labels)
-      StringSet.empty loops
-  in
-  let rec fix body =
-    let next = unroll_static_loops_once full_unroll_labels body in
-    if next = body then body else fix (optimize_body next)
-  in
-  fix body
 
 let close_linear_loops body =
   let cfg = Cfg.of_instrs body in
@@ -2629,9 +2357,8 @@ let unroll_dynamic_loops body =
                         with
                         | Some summarized -> (preferred_factor, summarized)
                         | None ->
-                            let factor = if body_size <= 8 then 8 else 4 in
-                            ( factor,
-                              List.init factor (fun _ -> iteration_body)
+                            ( 4,
+                              List.init 4 (fun _ -> iteration_body)
                               |> List.concat )
                       in
                       let stride = Int64.abs (Int64.of_int step) in
@@ -3008,68 +2735,6 @@ let remove_unreachable_funcs funcs =
   let reachable = visit StringSet.empty [ "main" ] in
   List.filter (fun (func : Ir.func) -> StringSet.mem func.Ir.name reachable) funcs
 
-type param_fact =
-  | ParamConst of int
-  | ParamOverdef
-
-let merge_param_fact current operand =
-  match (current, operand) with
-  | None, Ir.Imm value -> Some (ParamConst value)
-  | Some (ParamConst current), Ir.Imm value when current = value ->
-      Some (ParamConst current)
-  | None, Ir.Reg _ | Some _, _ -> Some ParamOverdef
-
-let constant_param_facts funcs =
-  List.fold_left
-    (fun facts (func : Ir.func) ->
-      List.fold_left
-        (fun facts -> function
-          | Ir.Call (_, name, args) ->
-              let current =
-                StringMap.find_opt name facts |> Option.value ~default:IntMap.empty
-              in
-              let merged =
-                args
-                |> List.mapi (fun index operand -> (index, operand))
-                |> List.fold_left
-                     (fun params (index, operand) ->
-                       IntMap.add index
-                         (merge_param_fact (IntMap.find_opt index params) operand
-                         |> Option.get)
-                         params)
-                     current
-              in
-              StringMap.add name merged facts
-          | _ -> facts)
-        facts func.Ir.body)
-    StringMap.empty funcs
-
-let specialize_constant_params facts (func : Ir.func) =
-  match StringMap.find_opt func.Ir.name facts with
-  | None -> func
-  | Some params ->
-      let body =
-        List.map
-          (function
-            | Ir.LoadParam (dest, index) -> (
-                match IntMap.find_opt index params with
-                | Some (ParamConst value) -> Ir.Move (dest, Ir.Imm value)
-                | Some ParamOverdef | None -> Ir.LoadParam (dest, index))
-            | instr -> instr)
-          func.Ir.body
-      in
-      { func with Ir.body = optimize_body body }
-
-let propagate_constant_params rounds funcs =
-  let rec fix rounds funcs =
-    if rounds = 0 then funcs
-    else
-      let facts = constant_param_facts funcs in
-      let next = List.map (specialize_constant_params facts) funcs in
-      if next = funcs then funcs else fix (rounds - 1) next
-  in
-  fix rounds funcs
-
 let split_params body =
   let rec loop params = function
     | Ir.LoadParam (dest, index) :: rest -> loop ((index, dest) :: params) rest
@@ -3130,19 +2795,14 @@ let run ~enabled (program : Ir.program) =
     let funcs =
       program.Ir.funcs
       |> List.map optimize_func
-      |> remove_unreachable_funcs
-      |> propagate_constant_params 4
       |> inline_fix 4
       |> remove_unreachable_funcs
-      |> propagate_constant_params 4
       |> List.map (fun func ->
              let body =
                func.Ir.body
                |> close_linear_loops
                |> unroll_static_loops
-               |> close_linear_loops
                |> unroll_dynamic_loops
-               |> materialize_loop_immediates
              in
              let body =
                if body_has_call body then body else materialize_loop_bounds body
